@@ -371,9 +371,9 @@ export function MangaDetailView({
                     userRating={userRating}
                     interactive
                     disabled={ratingPending}
-                    canRate={Boolean(userProfile && userProfile.status === 'active')}
+                    canRate={Boolean(userProfile && userProfile.status !== 'banned')}
                     onRate={handleStarRate}
-                    onRequireSignIn={onSignInPrompt}
+                    onRequireSignIn={userProfile?.status === 'banned' ? () => void handleStarRate(1) : onSignInPrompt}
                   />
                 </div>
               )}

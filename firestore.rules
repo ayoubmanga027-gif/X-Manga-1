@@ -51,36 +51,80 @@ service cloud.firestore {
         url.size() >= 5 &&
         url.size() <= 1024 &&
         (
-          url.matches('^https?://[^\\s"\'<>`]+$') ||
-          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$') ||
-          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+_[0-9]+\\.(jpg|jpeg|png|webp)$')
+          (
+            url.size() >= 8 &&
+            (url[0:8] == 'https://' || url[0:7] == 'http://') &&
+            url.matches('^https?://[^\\s"\'<>`]+$')
+          ) ||
+          (
+            url.size() >= 20 &&
+            url[0:19] == '/src/assets/images/' &&
+            (
+              url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$') ||
+              url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+_[0-9]+\\.(jpg|jpeg|png|webp)$')
+            )
+          )
+        );
+    }
+
+    function isImageDataUrlPrefix(url) {
+      return url is string &&
+        url.size() >= 30 &&
+        (
+          url[0:23] == 'data:image/jpeg;base64,' ||
+          url[0:22] == 'data:image/png;base64,' ||
+          url[0:23] == 'data:image/webp;base64,'
         );
     }
 
     function isSafeCoverUrl(url) {
       return isSafeMediaUrl(url) || (
-        url is string &&
-        url.size() >= 30 &&
-        url.size() <= 260000 &&
-        url.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        isImageDataUrlPrefix(url) &&
+        url.size() <= 260000
       );
     }
 
+    function isSafeChunkDataUrl(url) {
+      return isImageDataUrlPrefix(url) &&
+        url.size() <= 200000;
+    }
+
     function isSafePageUrl(url) {
-      return isSafeMediaUrl(url) || (
-        url is string &&
-        url.size() >= 30 &&
-        url.size() <= 60000 &&
-        url.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+      return url is string && (
+        (
+          url.size() >= 10 &&
+          url.size() <= 80 &&
+          url[0:8] == 'chunk://' &&
+          url.matches('^chunk://[a-zA-Z0-9_\\-]+/[0-9]+$')
+        ) ||
+        isSafeMediaUrl(url) ||
+        (
+          isImageDataUrlPrefix(url) &&
+          url.size() <= 60000
+        )
       );
     }
 
     function isRootAdminEmail() {
-      return isVerifiedUser() && request.auth.token.email == 'ayoubmanga027@gmail.com';
+      return isVerifiedUser() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'ayoubmanga027@gmail.com';
     }
 
     function isAdmin() {
       return isRootAdminEmail();
+    }
+
+    function isModerator() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'moderator' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isCatalogManager() {
+      return isAdmin() || isModerator();
     }
 
     function isNotBanned() {
@@ -100,10 +144,26 @@ service cloud.firestore {
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         (!('photoUrl' in data) || isOptionalSafeExternalUrl(data.photoUrl)) &&
-        (data.role == 'reader' || data.role == 'admin') &&
+        (data.role == 'reader' || data.role == 'moderator' || data.role == 'admin') &&
         (data.status == 'active' || data.status == 'banned') &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidUserNotification(data, userId, notificationId) {
+      return data.keys().hasAll(['id', 'userId', 'type', 'title', 'message', 'read', 'senderId', 'senderName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'type', 'title', 'message', 'read', 'senderId', 'senderName', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.id == notificationId &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        (data.type == 'warning' || data.type == 'notice') &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 600 &&
+        data.read is bool &&
+        isValidId(data.senderId) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+        data.createdAt is timestamp;
     }
 
     function isValidTagAt(tags, idx) {
@@ -128,9 +188,7 @@ service cloud.firestore {
     function hasValidPagesSliceA(pages) {
       return isValidPageAt(pages, 0) && isValidPageAt(pages, 1) && isValidPageAt(pages, 2) && isValidPageAt(pages, 3) &&
         isValidPageAt(pages, 4) && isValidPageAt(pages, 5) && isValidPageAt(pages, 6) && isValidPageAt(pages, 7) &&
-        isValidPageAt(pages, 8) && isValidPageAt(pages, 9) && isValidPageAt(pages, 10) && isValidPageAt(pages, 11) &&
-        isValidPageAt(pages, 12) && isValidPageAt(pages, 13) && isValidPageAt(pages, 14) && isValidPageAt(pages, 15) &&
-        isValidPageAt(pages, 16) && isValidPageAt(pages, 17) && isValidPageAt(pages, 18) && isValidPageAt(pages, 19);
+        isValidPageAt(pages, 8) && isValidPageAt(pages, 9) && isValidPageAt(pages, 20);
     }
 
     function hasValidPages(pages) {
@@ -196,6 +254,40 @@ service cloud.firestore {
         data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
         hasValidPages(data.pages) &&
         data.viewsCount is int && data.viewsCount >= 0 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChunkItemAt(items, idx) {
+      return items.size() <= idx || isSafeChunkDataUrl(items[idx]);
+    }
+
+    function hasValidChunkItems(items) {
+      return items is list &&
+        items.size() >= 1 &&
+        items.size() <= 8 &&
+        isValidChunkItemAt(items, 0) &&
+        isValidChunkItemAt(items, 1) &&
+        isValidChunkItemAt(items, 2) &&
+        isValidChunkItemAt(items, 3) &&
+        isValidChunkItemAt(items, 4) &&
+        isValidChunkItemAt(items, 5) &&
+        isValidChunkItemAt(items, 6) &&
+        isValidChunkItemAt(items, 7);
+    }
+
+    function isValidChapterChunk(data, mangaId, chapterId, chunkId) {
+      return data.keys().hasAll(['id', 'mangaId', 'chapterId', 'index', 'items', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'mangaId', 'chapterId', 'index', 'items', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == chunkId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        isValidId(data.chapterId) &&
+        data.chapterId == chapterId &&
+        data.index is int && data.index >= 0 && data.index <= 120 &&
+        hasValidChunkItems(data.items) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -348,10 +440,10 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
-    // Users (PII Isolated: email only readable by owner or admin)
+    // Users (PII Isolated: email only readable by owner, admin, or moderator)
     match /users/{userId} {
-      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isCatalogManager());
+      allow list: if isCatalogManager();
 
       allow create: if isValidId(userId) &&
         isVerifiedUser() &&
@@ -373,9 +465,19 @@ service cloud.firestore {
         (
           (
             isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt']) &&
+            (
+              existing().email.lower() != 'ayoubmanga027@gmail.com'
+                ? (incoming().role == 'reader' || incoming().role == 'moderator')
+                : (incoming().role == 'admin' && incoming().status == 'active')
+            )
+          ) ||
+          (
+            isModerator() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
             incoming().role == existing().role &&
-            (existing().email != 'ayoubmanga027@gmail.com' || incoming().status == 'active')
+            existing().role == 'reader' &&
+            existing().email.lower() != 'ayoubmanga027@gmail.com'
           ) ||
           (
             request.auth.uid == userId &&
@@ -400,6 +502,36 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(userId) && isValidId(mangaId) && isVerifiedUser() && request.auth.uid == userId;
       }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+
+        allow create: if isValidId(userId) && isValidId(notificationId) &&
+          isAdmin() &&
+          isValidUserNotification(incoming(), userId, notificationId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          incoming().senderId == request.auth.uid &&
+          incoming().read == false &&
+          incoming().createdAt == request.time;
+
+        allow update: if isValidId(userId) && isValidId(notificationId) &&
+          isVerifiedUser() &&
+          request.auth.uid == userId &&
+          isValidUserNotification(incoming(), userId, notificationId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().type == existing().type &&
+          incoming().title == existing().title &&
+          incoming().message == existing().message &&
+          incoming().senderId == existing().senderId &&
+          incoming().senderName == existing().senderName &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+          incoming().read == true;
+
+        allow delete: if isValidId(userId) && isValidId(notificationId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      }
     }
 
     // Manga Catalog
@@ -408,7 +540,7 @@ service cloud.firestore {
       allow list: if true;
 
       allow create: if isValidId(mangaId) &&
-        isAdmin() &&
+        isCatalogManager() &&
         isValidManga(incoming(), mangaId) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
@@ -421,7 +553,7 @@ service cloud.firestore {
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         (
-          // Tier 1: Admin full edit & real counter synchronization
+          // Tier 1A: Owner full edit & real counter synchronization
           (
             isAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -431,6 +563,18 @@ service cloud.firestore {
               'watermarkEnabled', 'watermarkText',
               'chaptersCount', 'likesCount', 'commentsCount',
               'ratingSum', 'ratingCount', 'viewsCount', 'updatedAt'
+            ]) &&
+            incoming().updatedAt == request.time
+          ) ||
+          // Tier 1B: Moderator catalog & chaptersCount management only
+          (
+            isModerator() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
+              'workType', 'releaseYear', 'ageRating', 'tags', 'status',
+              'featured', 'allowComments', 'allowRatings',
+              'watermarkEnabled', 'watermarkText',
+              'chaptersCount', 'updatedAt'
             ]) &&
             incoming().updatedAt == request.time
           ) ||
@@ -477,7 +621,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isValidId(mangaId) && isAdmin();
+      allow delete: if isValidId(mangaId) && isCatalogManager();
 
       // Chapters subcollection
       match /chapters/{chapterId} {
@@ -485,7 +629,7 @@ service cloud.firestore {
         allow list: if isValidId(mangaId);
 
         allow create: if isValidId(mangaId) && isValidId(chapterId) &&
-          isAdmin() &&
+          isCatalogManager() &&
           isValidChapter(incoming(), mangaId, chapterId) &&
           exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
           incoming().createdBy == request.auth.uid &&
@@ -501,7 +645,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           (
             (
-              isAdmin() &&
+              isCatalogManager() &&
               incoming().diff(existing()).affectedKeys().hasOnly(['number', 'title', 'pages', 'updatedAt']) &&
               incoming().updatedAt == request.time
             ) ||
@@ -512,7 +656,32 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isValidId(mangaId) && isValidId(chapterId) && isAdmin();
+        allow delete: if isValidId(mangaId) && isValidId(chapterId) && isCatalogManager();
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(mangaId) && isValidId(chapterId) && isValidId(chunkId);
+          allow list: if isValidId(mangaId) && isValidId(chapterId);
+
+          allow create: if isValidId(mangaId) && isValidId(chapterId) && isValidId(chunkId) &&
+            isCatalogManager() &&
+            isValidChapterChunk(incoming(), mangaId, chapterId, chunkId) &&
+            exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+            incoming().createdBy == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time;
+
+          allow update: if isValidId(mangaId) && isValidId(chapterId) && isValidId(chunkId) &&
+            isCatalogManager() &&
+            isValidChapterChunk(incoming(), mangaId, chapterId, chunkId) &&
+            incoming().id == existing().id &&
+            incoming().mangaId == existing().mangaId &&
+            incoming().chapterId == existing().chapterId &&
+            incoming().createdBy == existing().createdBy &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time;
+
+          allow delete: if isValidId(mangaId) && isValidId(chapterId) && isValidId(chunkId) && isCatalogManager();
+        }
       }
 
       // Likes subcollection (Facebook-style reaction)

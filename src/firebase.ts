@@ -65,28 +65,62 @@ export interface FirestoreErrorInfo {
 export function getReadableFirestoreError(error: unknown, lang: 'ar' | 'en' = 'ar'): string {
   const msg = error instanceof Error ? error.message : String(error);
   const lower = msg.toLowerCase();
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const suffix = code ? ` (${code})` : '';
+
   if (lang === 'en') {
     if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
       return 'Permission denied or your account is currently restricted.';
     }
-    if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable')) {
-      return 'Unable to reach database. Check your network connection and try again.';
+    if (lower.includes('unauthenticated')) {
+      return 'Your session expired. Please sign in again with Google.';
+    }
+    if (lower.includes('resource-exhausted') || lower.includes('exceeds the maximum')) {
+      return 'Upload size or daily Firestore quota exceeded. Try fewer/smaller pages.';
+    }
+    if (lower.includes('invalid-argument')) {
+      return 'Invalid chapter data or oversized image payload.';
+    }
+    if (
+      lower.includes('offline') ||
+      lower.includes('network') ||
+      lower.includes('unavailable') ||
+      lower.includes('deadline-exceeded')
+    ) {
+      return 'Unable to reach database or request timed out. Check your connection and try again.';
     }
     if (lower.includes('not-found')) {
       return 'The requested item was not found in the database.';
     }
-    return 'Database request failed. Please try again.';
+    return `Database request failed${suffix}. Please try again.`;
   }
   if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
-    return 'ليس لديك صلاحية تنفيذ هذه العملية أو تم تقييد الحساب.';
+    return 'ليس لديك صلاحية تنفيذ هذه العملية أو تم تقييد الحساب (تأكد من تسجيل الدخول بحساب المالك).';
   }
-  if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable')) {
-    return 'تعذر الاتصال بقاعدة البيانات حالياً. تحقق من الشبكة وحاول مجدداً.';
+  if (lower.includes('unauthenticated')) {
+    return 'انتهت جلسة تسجيل الدخول. يرجى تسجيل الدخول بحساب Google مرة أخرى.';
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('exceeds the maximum')) {
+    return 'تجاوز حجم البيانات المسموح أو الحصة اليومية لقاعدة البيانات. حاول تقسيم الفصل أو تقليل حجم الصور.';
+  }
+  if (lower.includes('invalid-argument')) {
+    return 'بيانات الفصل أو إحدى الصور غير صالحة للحفظ في قاعدة البيانات.';
+  }
+  if (
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('unavailable') ||
+    lower.includes('deadline-exceeded')
+  ) {
+    return 'تعذر الاتصال بقاعدة البيانات أو انتهت مهلة الإرسال. تحقق من الشبكة وحاول مجدداً.';
   }
   if (lower.includes('not-found')) {
     return 'العنصر المطلوب غير موجود في قاعدة البيانات.';
   }
-  return 'حدث خطأ أثناء الاتصال بقاعدة البيانات. يرجى المحاولة مرة أخرى.';
+  return `حدث خطأ أثناء الاتصال بقاعدة البيانات${suffix}. يرجى المحاولة مرة أخرى.`;
 }
 
 export function reportFirestoreError(

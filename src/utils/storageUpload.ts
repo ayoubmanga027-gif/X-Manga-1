@@ -2,10 +2,11 @@ import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { storage } from '../firebase';
 
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024; // 25 MB per page/cover
-const STORAGE_TIMEOUT_MS = 4500;
+const STORAGE_TIMEOUT_MS = 1200;
 const IMAGE_EXTENSION_REGEX = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i;
 
 let storageUnavailableThisSession = false;
+let storageProbeInFlight: Promise<string | null> | null = null;
 
 export function naturalCompareFilenames(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
@@ -36,23 +37,18 @@ export function getReadableStorageError(error: unknown, isArabic: boolean): stri
 
   if (code === 'storage/unauthorized' || msg.includes('permission') || msg.includes('unauthorized')) {
     return isArabic
-      ? 'رفع الصور متوقف حالياً في Firebase Storage؛ فعّل Storage وقواعد الكتابة للمالك في Firebase Console، أو استخدم استيراد الروابط المباشرة بالأسفل.'
-      : 'Firebase Storage denied upload. Enable Storage & owner write rules in Firebase Console, or use bulk direct HTTPS URLs below.';
+      ? 'رفع الصور متوقف حالياً في Firebase Storage؛ تم التحويل للمعالجة الذكية التلقائية.'
+      : 'Firebase Storage denied upload; using automatic local optimization.';
   }
   if (code === 'storage/bucket-not-found' || code === 'storage/project-not-found') {
     return isArabic
-      ? 'مساحة Firebase Storage غير مفعلة بعد لهذا المشروع. فعّلها من Firebase Console أو استخدم الروابط المباشرة.'
-      : 'Firebase Storage bucket is not initialized yet. Enable it in Firebase Console or paste direct image URLs.';
+      ? 'مساحة Firebase Storage غير مفعلة؛ سيتم حفظ الصور تلقائياً في قاعدة البيانات.'
+      : 'Firebase Storage bucket not initialized; saving optimized images directly.';
   }
   if (code === 'storage/quota-exceeded') {
     return isArabic
       ? 'تم تجاوز المساحة المجانية لـ Firebase Storage.'
       : 'Firebase Storage free-tier quota exceeded.';
-  }
-  if (msg.includes('chapter_budget_exceeded')) {
-    return isArabic
-      ? 'تم بلوغ الحد الأقصى لحجم الفصل الواحد في قاعدة البيانات (~800 كيلوبايت بدون Storage). يمكنك رفع فصول أصغر أو استخدام روابط صور مباشرة للـ 120 صفحة.'
-      : 'Reached the single-chapter database size limit (~800 KB without Storage). Split into smaller chapters or use direct image URLs.';
   }
   if (msg.includes('decode') || msg.includes('image_decode_failed')) {
     return isArabic
@@ -176,19 +172,20 @@ export async function compressCoverImageToDataUrl(
 
 export async function compressChapterPageToDataUrl(
   file: File,
-  maxDataUrlLen = 24000
+  maxDataUrlLen = 135000
 ): Promise<string> {
   return compressWithPresets(
     file,
     [
+      { maxW: 880, maxH: 1320 },
       { maxW: 720, maxH: 1080 },
       { maxW: 560, maxH: 840 },
       { maxW: 440, maxH: 660 },
-      { maxW: 340, maxH: 520 },
+      { maxW: 360, maxH: 540 },
     ],
-    [0.72, 0.6, 0.5, 0.4, 0.32],
+    [0.82, 0.7, 0.58, 0.45, 0.34, 0.25],
     maxDataUrlLen,
-    Math.min(60000, Math.max(maxDataUrlLen, 36000))
+    185000
   );
 }
 
@@ -251,18 +248,48 @@ export async function uploadImageToStorage(
   });
 }
 
+async function tryUploadWithSharedProbe(
+  file: File,
+  storagePath: string,
+  onProgress?: (pct: number) => void
+): Promise<string | null> {
+  if (storageUnavailableThisSession) return null;
+
+  if (storageProbeInFlight) {
+    const probed = await storageProbeInFlight;
+    if (!probed || storageUnavailableThisSession) return null;
+  }
+
+  const runAttempt = async (): Promise<string | null> => {
+    try {
+      return await uploadImageToStorage(file, storagePath, onProgress, STORAGE_TIMEOUT_MS);
+    } catch {
+      storageUnavailableThisSession = true;
+      return null;
+    }
+  };
+
+  if (!storageProbeInFlight) {
+    const p = runAttempt().finally(() => {
+      if (storageProbeInFlight === p) {
+        storageProbeInFlight = null;
+      }
+    });
+    storageProbeInFlight = p;
+    return p;
+  }
+
+  return runAttempt();
+}
+
 export async function uploadCoverWithFallback(
   file: File,
   storagePath: string,
   onProgress?: (pct: number) => void
 ): Promise<{ url: string; usedLocalFallback: boolean }> {
-  if (!storageUnavailableThisSession) {
-    try {
-      const url = await uploadImageToStorage(file, storagePath, onProgress, STORAGE_TIMEOUT_MS);
-      return { url, usedLocalFallback: false };
-    } catch {
-      storageUnavailableThisSession = true;
-    }
+  const uploadedUrl = await tryUploadWithSharedProbe(file, storagePath, onProgress);
+  if (uploadedUrl) {
+    return { url: uploadedUrl, usedLocalFallback: false };
   }
 
   onProgress?.(55);
@@ -273,21 +300,13 @@ export async function uploadCoverWithFallback(
 
 export async function uploadChapterPageWithFallback(
   file: File,
-  storagePath: string,
-  maxFallbackChars = 24000
+  storagePath: string
 ): Promise<{ url: string; usedLocalFallback: boolean }> {
-  if (!storageUnavailableThisSession) {
-    try {
-      const url = await uploadImageToStorage(file, storagePath, undefined, STORAGE_TIMEOUT_MS);
-      return { url, usedLocalFallback: false };
-    } catch {
-      storageUnavailableThisSession = true;
-    }
+  const uploadedUrl = await tryUploadWithSharedProbe(file, storagePath);
+  if (uploadedUrl) {
+    return { url: uploadedUrl, usedLocalFallback: false };
   }
 
-  if (maxFallbackChars < 9000) {
-    throw new Error('chapter_budget_exceeded');
-  }
-  const dataUrl = await compressChapterPageToDataUrl(file, maxFallbackChars);
+  const dataUrl = await compressChapterPageToDataUrl(file);
   return { url: dataUrl, usedLocalFallback: true };
 }

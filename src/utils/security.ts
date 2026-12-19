@@ -13,18 +13,21 @@ export const BLUEPRINT_LIMITS = {
   tagsCountMax: 6,
   urlMax: 1024,
   coverDataUrlMax: 260000,
-  pageDataUrlMax: 60000,
+  pageDataUrlMax: 200000,
   commentMax: 800,
   reportDetailsMax: 400,
   adLabelMax: 40,
   btnLabelMax: 30,
   heroBtnLabelMax: 40,
   pagesMax: 120,
+  notificationTitleMax: 100,
+  notificationMessageMax: 600,
 } as const;
 
 const EXTERNAL_URL_REGEX = /^https?:\/\/[^\s"'<>`]+$/;
 const BUNDLED_ASSET_REGEX = /^\/src\/assets\/images\/[a-zA-Z0-9_\-]+\.(jpg|jpeg|png|webp)$/;
 const SAFE_COVER_DATA_URL_REGEX = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const CHUNK_POINTER_REGEX = /^chunk:\/\/[a-zA-Z0-9_\-]+\/[0-9]+$/;
 const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 
 export function isValidId(id: string): boolean {
@@ -65,6 +68,9 @@ export function isSafeCoverUrl(url: string): boolean {
 export function isSafeChapterPageUrl(url: string): boolean {
   const trimmed = url.trim();
   if (isSafeMediaUrl(trimmed)) return true;
+  if (trimmed.length >= 10 && trimmed.length <= 80 && CHUNK_POINTER_REGEX.test(trimmed)) {
+    return true;
+  }
   return (
     trimmed.length >= 30 &&
     trimmed.length <= BLUEPRINT_LIMITS.pageDataUrlMax &&

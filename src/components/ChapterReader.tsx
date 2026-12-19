@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns,
+  Loader2,
   Maximize2,
   Minimize2,
   Rows,
@@ -13,6 +14,7 @@ import {
 import { localizeChapter, localizeManga } from '../i18n/catalogTranslations';
 import { useI18n } from '../i18n/I18nContext';
 import { ChapterItem, MangaItem } from '../types';
+import { hasChunkedPages, resolveChapterPages } from '../utils/chapterChunks';
 import { SafeImage } from './SafeImage';
 
 interface ChapterReaderProps {
@@ -71,15 +73,49 @@ export function ChapterReader({
   const { lang, isArabic, t, preferences } = useI18n();
   const manga = localizeManga(rawManga, lang);
   const chapter = localizeChapter(rawChapter, lang);
-  const pages = useMemo(
+  const rawPages = useMemo(
     () => (Array.isArray(chapter.pages) ? chapter.pages : []),
     [chapter.pages]
   );
+  const [resolvedPages, setResolvedPages] = useState<string[]>(() =>
+    hasChunkedPages(rawPages) ? [] : rawPages
+  );
+  const [resolvingChunks, setResolvingChunks] = useState<boolean>(() =>
+    hasChunkedPages(rawPages)
+  );
+
+  useEffect(() => {
+    let active = true;
+    if (!hasChunkedPages(rawPages)) {
+      setResolvedPages(rawPages);
+      setResolvingChunks(false);
+      return;
+    }
+    setResolvingChunks(true);
+    void resolveChapterPages(manga.id, rawChapter.id, rawPages)
+      .then((loaded) => {
+        if (active) {
+          setResolvedPages(loaded);
+          setResolvingChunks(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setResolvedPages(rawPages);
+          setResolvingChunks(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [manga.id, rawChapter.id, rawPages]);
+
+  const pages = resolvedPages;
 
   const [readMode, setReadMode] = useState<'vertical' | 'single'>(preferences.defaultReadMode);
   const [widthPreset, setWidthPreset] = useState<WidthPreset>('normal');
   const [currentPageIndex, setCurrentPageIndex] = useState(() =>
-    Math.min(Math.max(0, initialPageIndex), Math.max(0, pages.length - 1))
+    Math.min(Math.max(0, initialPageIndex), Math.max(0, rawPages.length - 1))
   );
   const [scrollPct, setScrollPct] = useState(0);
   const lastReportedPctRef = useRef(-1);
@@ -338,7 +374,14 @@ export function ChapterReader({
 
       {/* Pages Viewport with Automatic Watermark */}
       <div className={`${WIDTH_CLASSES[widthPreset]} mx-auto px-2 sm:px-4 pt-5 transition-all ${toneClass}`}>
-        {pages.length === 0 ? (
+        {resolvingChunks ? (
+          <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-12 flex flex-col items-center justify-center gap-3 text-sm text-zinc-300">
+            <Loader2 className="w-7 h-7 text-blue-400 animate-spin" />
+            <span>
+              {isArabic ? 'جاري تحميل صفحات الفصل...' : 'Loading chapter pages...'}
+            </span>
+          </div>
+        ) : pages.length === 0 ? (
           <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-10 text-center text-sm text-zinc-400">
             {t.reader.noPages}
           </div>

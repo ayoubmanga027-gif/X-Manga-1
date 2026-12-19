@@ -34,6 +34,7 @@ interface ChapterPagesSchedulerProps {
   chapterKey: string;
   pages: ScheduledPage[];
   onChange: (next: ScheduledPage[]) => void;
+  onUploadingChange?: (uploading: boolean) => void;
   isArabic: boolean;
   onNotify: (type: 'ok' | 'err', text: string) => void;
 }
@@ -47,6 +48,7 @@ export function ChapterPagesScheduler({
   chapterKey,
   pages,
   onChange,
+  onUploadingChange,
   isArabic,
   onNotify,
 }: ChapterPagesSchedulerProps) {
@@ -114,37 +116,25 @@ export function ChapterPagesScheduler({
     }
 
     setUploading(true);
+    onUploadingChange?.(true);
     setUploadDone(0);
     setUploadTotal(sortedFiles.length);
-
-    const MAX_CHAPTER_INLINE_BUDGET = 800000;
-    let currentInlineChars = pages.reduce(
-      (acc, p) => acc + (p.url.startsWith('data:') ? p.url.length : 0),
-      0
-    );
 
     const uploadedItems: ScheduledPage[] = [];
     let firstError: unknown = null;
     let usedFallbackAny = false;
 
     try {
-      // Upload/process in small parallel batches (4 at a time) for speed with 40+ pages
+      // Upload/optimize in parallel batches (4 at a time) for speed with 40+ pages
       const batchSize = 4;
       for (let i = 0; i < sortedFiles.length; i += batchSize) {
         const slice = sortedFiles.slice(i, i + batchSize);
-        const remainingFiles = sortedFiles.length - i;
-        const remainingBudget = Math.max(0, MAX_CHAPTER_INLINE_BUDGET - currentInlineChars);
-        const perPageBudget = Math.min(
-          48000,
-          Math.floor(remainingBudget / Math.max(1, remainingFiles))
-        );
-
         const batchResults = await Promise.allSettled(
           slice.map(async (file, offset) => {
             const idx = i + offset + 1;
             const safeName = sanitizeStorageFileName(file.name);
             const path = `chapters/${mangaId}/${chapterKey}/${String(pages.length + idx).padStart(3, '0')}_${Date.now()}_${safeName}`;
-            const result = await uploadChapterPageWithFallback(file, path, perPageBudget);
+            const result = await uploadChapterPageWithFallback(file, path);
             return {
               page: {
                 uid: makePageUid(),
@@ -156,24 +146,17 @@ export function ChapterPagesScheduler({
           })
         );
 
-        let abortEarly = false;
         for (const res of batchResults) {
           if (res.status === 'fulfilled') {
             uploadedItems.push(res.value.page);
             if (res.value.usedFallback) {
               usedFallbackAny = true;
-              currentInlineChars += res.value.page.url.length;
             }
             setUploadDone((c) => c + 1);
-          } else {
-            if (!firstError) firstError = res.reason;
-            const msg = res.reason instanceof Error ? res.reason.message : '';
-            if (msg.includes('chapter_budget_exceeded')) {
-              abortEarly = true;
-            }
+          } else if (!firstError) {
+            firstError = res.reason;
           }
         }
-        if (abortEarly) break;
       }
 
       if (uploadedItems.length > 0) {
@@ -182,8 +165,8 @@ export function ChapterPagesScheduler({
           'ok',
           usedFallbackAny
             ? tr(
-                `تم ضغط وجدولة ${uploadedItems.length} صفحة من جهازك بنجاح.`,
-                `Optimized and scheduled ${uploadedItems.length} page(s) from your device.`
+                `تم تجهيز وضغط وجدولة ${uploadedItems.length} صفحة بنجاح (جاهزة للنشر).`,
+                `Optimized and scheduled ${uploadedItems.length} page(s) ready to publish.`
               )
             : tr(
                 `تم رفع وجدولة ${uploadedItems.length} صورة بنجاح.`,
@@ -194,12 +177,10 @@ export function ChapterPagesScheduler({
       if (firstError) {
         const msg = getReadableStorageError(firstError, isArabic);
         setUploadError(msg);
-        if (msg.includes('Storage') || msg.includes('روابط') || msg.includes('URLs')) {
-          setShowBulkUrls(true);
-        }
       }
     } finally {
       setUploading(false);
+      onUploadingChange?.(false);
     }
   };
 

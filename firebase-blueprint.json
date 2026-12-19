@@ -27,7 +27,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "reader"]
+          "enum": ["admin", "moderator", "reader"]
         },
         "status": {
           "type": "string",
@@ -43,6 +43,23 @@
         }
       },
       "required": ["uid", "displayName", "email", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Direct administrative warning or notification sent to a specific user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["warning", "notice"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "read": { "type": "boolean" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "title", "message", "read", "senderId", "senderName", "createdAt"]
     },
     "Manga": {
       "title": "Manga",
@@ -229,6 +246,22 @@
         }
       },
       "required": ["id", "mangaId", "number", "title", "pages", "viewsCount", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ChapterChunk": {
+      "title": "ChapterChunk",
+      "description": "Ordered batch of compressed chapter page images stored under a chapter when Firebase Storage is unavailable.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mangaId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "integer" },
+        "items": { "type": "array", "description": "Up to 8 encoded manga page images." },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "mangaId", "chapterId", "index", "items", "createdBy", "createdAt", "updatedAt"]
     },
     "MangaLike": {
       "title": "MangaLike",
@@ -496,6 +529,10 @@
       "schema": { "$ref": "#/entities/Bookmark" },
       "description": "User-saved manga bookmarks."
     },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "Admin-issued warnings and notifications for a specific user."
+    },
     "/mangas/{mangaId}": {
       "schema": { "$ref": "#/entities/Manga" },
       "description": "Manga catalog series."
@@ -503,6 +540,10 @@
     "/mangas/{mangaId}/chapters/{chapterId}": {
       "schema": { "$ref": "#/entities/Chapter" },
       "description": "Ordered chapters within a manga series."
+    },
+    "/mangas/{mangaId}/chapters/{chapterId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ChapterChunk" },
+      "description": "Chunked page image payloads belonging to a chapter."
     },
     "/mangas/{mangaId}/likes/{userId}": {
       "schema": { "$ref": "#/entities/MangaLike" },

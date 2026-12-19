@@ -8,8 +8,10 @@ import {
   MangaComment,
   MangaItem,
   MangaStatus,
+  NotificationType,
   ReportReason,
   ReportStatus,
+  UserNotification,
   UserProfile,
   WorkType,
 } from '../types';
@@ -127,15 +129,37 @@ export function normalizeUserProfile(
   raw: Record<string, unknown> | undefined
 ): UserProfile {
   const data = raw ?? {};
+  const role =
+    data.role === 'admin' ? 'admin' : data.role === 'moderator' ? 'moderator' : 'reader';
   return {
     uid: safeString(data.uid, uid) || uid,
     displayName: safeString(data.displayName).trim() || 'قارئ',
     email: safeString(data.email),
     photoUrl: safeString(data.photoUrl),
-    role: data.role === 'admin' ? 'admin' : 'reader',
+    role,
     status: data.status === 'banned' ? 'banned' : 'active',
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
+  };
+}
+
+export function normalizeUserNotification(
+  id: string,
+  userId: string,
+  raw: Record<string, unknown> | undefined
+): UserNotification {
+  const data = raw ?? {};
+  const type: NotificationType = data.type === 'warning' ? 'warning' : 'notice';
+  return {
+    id: safeString(data.id, id) || id,
+    userId: safeString(data.userId, userId) || userId,
+    type,
+    title: safeString(data.title).trim() || (type === 'warning' ? 'إنذار إداري' : 'إشعار'),
+    message: safeString(data.message).trim(),
+    read: Boolean(data.read),
+    senderId: safeString(data.senderId),
+    senderName: safeString(data.senderName).trim() || 'الإدارة',
+    createdAt: data.createdAt,
   };
 }
 

@@ -1,4 +1,4 @@
-import { Globe, SlidersHorizontal, User } from 'lucide-react';
+import { Bell, Globe, SlidersHorizontal, User } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { UserProfile } from '../types';
 import { GoogleIcon } from './GoogleIcon';
@@ -21,6 +21,8 @@ interface NavbarProps {
   authLoading: boolean;
   onSignIn: () => void;
   onOpenSideDrawer: () => void;
+  unreadNotificationsCount?: number;
+  onOpenNotifications?: () => void;
 }
 
 export function Navbar({
@@ -31,6 +33,8 @@ export function Navbar({
   authLoading,
   onSignIn,
   onOpenSideDrawer,
+  unreadNotificationsCount = 0,
+  onOpenNotifications,
 }: NavbarProps) {
   const { lang, t, updatePreferences } = useI18n();
 
@@ -105,20 +109,46 @@ export function Navbar({
           </button>
 
           {userProfile ? (
-            <button
-              type="button"
-              onClick={() => onSelectTab('account')}
-              disabled={authLoading}
-              title={`${t.nav.account} (${userProfile.displayName})`}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'account'
-                  ? 'bg-blue-600 border-blue-500 text-white shadow-sm shadow-blue-950/60'
-                  : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-100'
-              }`}
-            >
-              <User className={`w-3.5 h-3.5 shrink-0 ${activeTab === 'account' ? 'text-white' : 'text-blue-400'}`} />
-              <span className="max-w-[100px] truncate">{userProfile.displayName}</span>
-            </button>
+            <>
+              {onOpenNotifications && (
+                <button
+                  type="button"
+                  onClick={onOpenNotifications}
+                  title={lang === 'ar' ? 'الإشعارات والإنذارات' : 'Notifications & Warnings'}
+                  aria-label={lang === 'ar' ? 'الإشعارات والإنذارات' : 'Notifications & Warnings'}
+                  className={`relative inline-flex items-center justify-center w-10 h-10 rounded-xl border transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 shrink-0 cursor-pointer ${
+                    unreadNotificationsCount > 0
+                      ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white shadow-sm shadow-blue-950/60'
+                      : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-100'
+                  }`}
+                >
+                  <Bell
+                    className={`w-4 h-4 ${
+                      unreadNotificationsCount > 0 ? 'text-white' : 'text-blue-400'
+                    }`}
+                  />
+                  {unreadNotificationsCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-black border border-blue-400 text-[10px] font-mono-num font-bold text-white flex items-center justify-center">
+                      {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSelectTab('account')}
+                disabled={authLoading}
+                title={`${t.nav.account} (${userProfile.displayName})`}
+                className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'account'
+                    ? 'bg-blue-600 border-blue-500 text-white shadow-sm shadow-blue-950/60'
+                    : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-100'
+                }`}
+              >
+                <User className={`w-3.5 h-3.5 shrink-0 ${activeTab === 'account' ? 'text-white' : 'text-blue-400'}`} />
+                <span className="max-w-[100px] truncate">{userProfile.displayName}</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"

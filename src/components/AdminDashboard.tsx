@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import {
   BarChart3,
+  Bell,
   BookPlus,
   CheckCircle2,
   Database,
@@ -31,6 +32,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -38,13 +40,21 @@ import {
   ThumbsUp,
   Trash2,
   UploadCloud,
+  UserCheck,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
-import { db, OperationType, reportFirestoreError } from '../firebase';
+import { auth, db, OperationType, reportFirestoreError } from '../firebase';
 import { localizeManga } from '../i18n/catalogTranslations';
 import { useI18n } from '../i18n/I18nContext';
 import { ChapterPagesScheduler, ScheduledPage } from './ChapterPagesScheduler';
+import {
+  deleteChapterAndChunks,
+  deleteChapterChunksOnly,
+  resolveChapterPages,
+  saveChapterWithChunks,
+} from '../utils/chapterChunks';
 import {
   getReadableStorageError,
   isLikelyImageFile,
@@ -70,6 +80,7 @@ import {
   MangaLike,
   MangaRating,
   MangaStatus,
+  NotificationType,
   ReportReason,
   UserProfile,
   WorkType,
@@ -151,11 +162,22 @@ export function AdminDashboard({
   const tr = (ar: string, en: string) => (isArabic ? ar : en);
   const isExclusiveOwner =
     userProfile.email.trim().toLowerCase() === ADMIN_ROOT_EMAIL.toLowerCase();
+  const isActiveModerator =
+    !isExclusiveOwner && userProfile.role === 'moderator' && userProfile.status === 'active';
+  const canAccessPanel = isExclusiveOwner || isActiveModerator;
 
-  const [section, setSection] = useState<AdminSection>('analytics');
+  const [section, setSection] = useState<AdminSection>(() =>
+    isExclusiveOwner ? 'analytics' : 'mangas'
+  );
   const [statusNotice, setStatusNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+
+  useEffect(() => {
+    if (!isExclusiveOwner && section !== 'mangas' && section !== 'users') {
+      setSection('mangas');
+    }
+  }, [isExclusiveOwner, section]);
 
   // Analytics state
   const [usersCount, setUsersCount] = useState<number>(0);
@@ -199,6 +221,10 @@ export function AdminDashboard({
   const [chapterTitle, setChapterTitle] = useState('');
   const [scheduledPages, setScheduledPages] = useState<ScheduledPage[]>([]);
   const [savingChapter, setSavingChapter] = useState(false);
+  const [uploadingChapterPages, setUploadingChapterPages] = useState(false);
+  const [chapterFormError, setChapterFormError] = useState<string | null>(null);
+  const [chapterFormSuccess, setChapterFormSuccess] = useState<string | null>(null);
+  const [chapterUploadProgress, setChapterUploadProgress] = useState<{ done: number; total: number } | null>(null);
 
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
   const mangaFormRef = useRef<HTMLDivElement | null>(null);
@@ -209,6 +235,12 @@ export function AdminDashboard({
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [userSearch, setUserSearch] = useState('');
+  const [updatingRoleUid, setUpdatingRoleUid] = useState<string | null>(null);
+  const [notifyTarget, setNotifyTarget] = useState<UserProfile | null>(null);
+  const [notifyType, setNotifyType] = useState<NotificationType>('warning');
+  const [notifyTitle, setNotifyTitle] = useState('');
+  const [notifyMessage, setNotifyMessage] = useState('');
+  const [sendingNotification, setSendingNotification] = useState(false);
 
   // Button settings form state
   const [btnForm, setBtnForm] = useState<ButtonSettings>(buttonSettings);
@@ -273,7 +305,7 @@ export function AdminDashboard({
 
   // Load users when Users tab is opened
   useEffect(() => {
-    if (!isExclusiveOwner || section !== 'users') return;
+    if (!canAccessPanel || section !== 'users') return;
     let active = true;
     async function loadUsers() {
       setUsersLoading(true);
@@ -298,7 +330,7 @@ export function AdminDashboard({
     return () => {
       active = false;
     };
-  }, [section, isExclusiveOwner, lang]);
+  }, [section, canAccessPanel, lang]);
 
   const loadReportsAndActivity = async () => {
     if (!isExclusiveOwner) return;
@@ -938,6 +970,8 @@ export function AdminDashboard({
     if (isSeedPreview) return;
     setDeletingMangaId(mangaId);
     try {
+      const chSnap = await getDocs(query(collection(db, 'mangas', mangaId, 'chapters'), limit(250)));
+      await Promise.all(chSnap.docs.map((d) => deleteChapterChunksOnly(mangaId, d.id)));
       await Promise.all([
         deleteSubcollectionDocs(mangaId, 'chapters'),
         deleteSubcollectionDocs(mangaId, 'comments'),
@@ -971,6 +1005,9 @@ export function AdminDashboard({
     setChapterNumber(String((m.chaptersCount || 0) + 1));
     setChapterTitle('');
     setScheduledPages([]);
+    setChapterFormError(null);
+    setChapterFormSuccess(null);
+    setChapterUploadProgress(null);
     setTimeout(() => {
       chapterManagerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 50);
@@ -1004,8 +1041,14 @@ export function AdminDashboard({
   };
 
   const syncExactChaptersCount = async (mangaId: string): Promise<number> => {
-    const countSnap = await getCountFromServer(collection(db, 'mangas', mangaId, 'chapters'));
-    const exactCount = countSnap.data().count;
+    let exactCount = chaptersList.length;
+    try {
+      const countSnap = await getCountFromServer(collection(db, 'mangas', mangaId, 'chapters'));
+      exactCount = countSnap.data().count;
+    } catch {
+      const snap = await getDocs(query(collection(db, 'mangas', mangaId, 'chapters'), limit(200)));
+      exactCount = snap.size;
+    }
     await updateDoc(doc(db, 'mangas', mangaId), {
       chaptersCount: exactCount,
       updatedAt: serverTimestamp(),
@@ -1016,103 +1059,131 @@ export function AdminDashboard({
   const handleSaveChapter = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedMangaForChapters) return;
+    setChapterFormError(null);
+    setChapterFormSuccess(null);
+
     if (isSeedPreview) {
-      showNotice(
-        'err',
-        tr(
-          'يرجى نشر المكتبة الأولية في Firebase قبل إضافة الفصول.',
-          'Please publish the starter library to Firebase before adding chapters.'
-        )
+      const msg = tr(
+        'يرجى الضغط على "تفعيل المكتبة الآن" أعلاه لحفظ المانغا في قاعدة البيانات قبل نشر الفصول.',
+        'Please publish the starter library to Firebase before adding chapters.'
       );
+      setChapterFormError(msg);
+      showNotice('err', msg);
       return;
     }
 
-    const num = Number(chapterNumber);
-    const cleanTitle = clampText(chapterTitle, BLUEPRINT_LIMITS.titleMax);
+    if (uploadingChapterPages) {
+      const msg = tr(
+        'انتظر لحظة حتى يكتمل تجهيز وضغط جميع الصور ثم أعد المحاولة.',
+        'Please wait until all images finish optimizing before publishing.'
+      );
+      setChapterFormError(msg);
+      return;
+    }
+
+    const rawNumText = chapterNumber.trim();
+    const num = rawNumText === '' ? NaN : Number(rawNumText);
     const rawLines = scheduledPages.map((p) => p.url.trim()).filter(Boolean);
 
-    if (Number.isNaN(num) || num < 0 || num > 99999) {
-      showNotice('err', tr('رقم الفصل غير صالح.', 'Invalid chapter number.'));
+    if (!Number.isFinite(num) || num < 0 || num > 99999) {
+      const msg = tr('رقم الفصل غير صالح (أدخل رقماً مثل 1 أو 2).', 'Invalid chapter number.');
+      setChapterFormError(msg);
+      showNotice('err', msg);
       return;
     }
-    if (!cleanTitle) {
-      showNotice('err', tr('يرجى إدخال عنوان الفصل.', 'Please enter a chapter title.'));
-      return;
-    }
+
+    const fallbackTitle = tr(`الفصل ${num}`, `Chapter ${num}`);
+    const cleanTitle = clampText(chapterTitle, BLUEPRINT_LIMITS.titleMax) || fallbackTitle;
+
     if (rawLines.length === 0 || rawLines.length > BLUEPRINT_LIMITS.pagesMax) {
-      showNotice(
-        'err',
-        tr(
-          `عدد الصفحات يجب أن يكون بين 1 و ${BLUEPRINT_LIMITS.pagesMax} صفحة.`,
-          `Page count must be between 1 and ${BLUEPRINT_LIMITS.pagesMax}.`
-        )
+      const msg = tr(
+        `يرجى رفع صورة واحدة على الأقل (الحد الأقصى ${BLUEPRINT_LIMITS.pagesMax} صفحة للفصل).`,
+        `Please upload between 1 and ${BLUEPRINT_LIMITS.pagesMax} pages.`
       );
+      setChapterFormError(msg);
+      showNotice('err', msg);
       return;
     }
     const invalidPage = rawLines.find((u) => !isSafeChapterPageUrl(u));
     if (invalidPage) {
-      showNotice(
-        'err',
-        tr(
-          'أحد روابط الصفحات غير صالح أو يتجاوز الحجم المسموح؛ يجب أن يبدأ بـ https:// أو يُرفع من الجهاز.',
-          'One of the page URLs is invalid or exceeds allowed size.'
-        )
+      const msg = tr(
+        'إحدى الصور غير صالحة أو حجمها أكبر من الحد المسموح؛ أزلها وأعد رفعها من الجهاز.',
+        'One of the page URLs is invalid or exceeds allowed size.'
       );
+      setChapterFormError(msg);
+      showNotice('err', msg);
       return;
     }
-    const totalPagesPayloadSize = rawLines.reduce((sum, u) => sum + u.length, 0);
-    if (totalPagesPayloadSize > 860000) {
-      showNotice(
-        'err',
-        tr(
-          'حجم صفحات الفصل الكلي يتجاوز حد المستند الواحد في Firestore (~860 كيلوبايت). قلّل عدد الصفحات المرفوعة محلياً أو استخدم روابط مباشرة.',
-          'Total chapter payload exceeds Firestore document budget (~860 KB). Reduce local pages or use direct URLs.'
-        )
+
+    const actorUid = auth.currentUser?.uid || userProfile.uid;
+    if (!actorUid) {
+      const msg = tr(
+        'يرجى تسجيل الدخول بحساب المالك مرة أخرى ثم إعادة المحاولة.',
+        'Please sign in again with the owner account and retry.'
       );
+      setChapterFormError(msg);
+      showNotice('err', msg);
       return;
     }
 
     setSavingChapter(true);
+    setChapterUploadProgress(null);
     const mangaId = selectedMangaForChapters.id;
+    const wasEdit = Boolean(editingChapterId);
     try {
       if (editingChapterId) {
-        await updateDoc(doc(db, 'mangas', mangaId, 'chapters', editingChapterId), {
+        await saveChapterWithChunks({
+          mangaId,
+          chapterId: editingChapterId,
+          isEdit: true,
           number: num,
           title: cleanTitle,
-          pages: rawLines,
-          updatedAt: serverTimestamp(),
+          rawPages: rawLines,
+          uid: actorUid,
+          onProgress: (done, total) => setChapterUploadProgress({ done, total }),
         });
-        showNotice('ok', tr('تم تحديث الفصل بنجاح.', 'Chapter updated successfully.'));
       } else {
         const chId = generateSafeId('ch');
-        await setDoc(doc(db, 'mangas', mangaId, 'chapters', chId), {
-          id: chId,
+        await saveChapterWithChunks({
           mangaId,
+          chapterId: chId,
+          isEdit: false,
           number: num,
           title: cleanTitle,
-          pages: rawLines,
-          viewsCount: 0,
-          createdBy: userProfile.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+          rawPages: rawLines,
+          uid: actorUid,
+          onProgress: (done, total) => setChapterUploadProgress({ done, total }),
         });
-        const exactCount = await syncExactChaptersCount(mangaId);
-        setSelectedMangaForChapters((prev) =>
-          prev && prev.id === mangaId ? { ...prev, chaptersCount: exactCount } : prev
-        );
-        showNotice('ok', tr('تم نشر الفصل الجديد بنجاح.', 'New chapter published successfully.'));
+        try {
+          const exactCount = await syncExactChaptersCount(mangaId);
+          setSelectedMangaForChapters((prev) =>
+            prev && prev.id === mangaId ? { ...prev, chaptersCount: exactCount } : prev
+          );
+        } catch {
+          // Chapter itself is already safely published; counter refresh is best-effort
+        }
       }
 
       setEditingChapterId(null);
+      setChapterFormError(null);
       await openChapterManager(selectedMangaForChapters);
+      const okMsg = wasEdit
+        ? tr(`تم تحديث الفصل (${rawLines.length} صفحة) بنجاح.`, `Chapter updated (${rawLines.length} pages).`)
+        : tr(`تم نشر الفصل #${num} (${rawLines.length} صفحة) بنجاح!`, `Chapter #${num} published (${rawLines.length} pages)!`);
+      setChapterFormSuccess(okMsg);
+      showNotice('ok', okMsg);
       await onRefreshMangas();
     } catch (err) {
-      showNotice(
-        'err',
-        reportFirestoreError(err, OperationType.WRITE, `mangas/${mangaId}/chapters`, lang)
-      );
+      const exactPath =
+        err instanceof Error && 'firestorePath' in err && typeof (err as { firestorePath?: unknown }).firestorePath === 'string'
+          ? ((err as { firestorePath?: string }).firestorePath as string)
+          : `mangas/${mangaId}/chapters`;
+      const readable = reportFirestoreError(err, OperationType.WRITE, exactPath, lang);
+      setChapterFormError(readable);
+      showNotice('err', readable);
     } finally {
       setSavingChapter(false);
+      setChapterUploadProgress(null);
     }
   };
 
@@ -1120,7 +1191,7 @@ export function AdminDashboard({
     if (!selectedMangaForChapters || isSeedPreview) return;
     const mangaId = selectedMangaForChapters.id;
     try {
-      await deleteDoc(doc(db, 'mangas', mangaId, 'chapters', chId));
+      await deleteChapterAndChunks(mangaId, chId);
       const exactCount = await syncExactChaptersCount(mangaId);
       setSelectedMangaForChapters((prev) =>
         prev && prev.id === mangaId ? { ...prev, chaptersCount: exactCount } : prev
@@ -1145,6 +1216,16 @@ export function AdminDashboard({
       );
       return;
     }
+    if (!isExclusiveOwner && target.role !== 'reader') {
+      showNotice(
+        'err',
+        tr(
+          'يمكن للمشرف حظر أو فك حظر القرّاء العاديين فقط.',
+          'Moderators can only ban or unban normal reader accounts.'
+        )
+      );
+      return;
+    }
     const nextStatus = target.status === 'active' ? 'banned' : 'active';
     try {
       await updateDoc(doc(db, 'users', target.uid), {
@@ -1162,6 +1243,119 @@ export function AdminDashboard({
       );
     } catch (err) {
       showNotice('err', reportFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`, lang));
+    }
+  };
+
+  const handleToggleModeratorRole = async (target: UserProfile) => {
+    if (!isExclusiveOwner) return;
+    if (target.email.trim().toLowerCase() === ADMIN_ROOT_EMAIL.toLowerCase()) {
+      showNotice(
+        'err',
+        tr('لا يمكن تعديل دور المالك الرئيسي.', 'Cannot modify the exclusive owner role.')
+      );
+      return;
+    }
+    const nextRole = target.role === 'moderator' ? 'reader' : 'moderator';
+    setUpdatingRoleUid(target.uid);
+    try {
+      await updateDoc(doc(db, 'users', target.uid), {
+        role: nextRole,
+        updatedAt: serverTimestamp(),
+      });
+      setUsersList((prev) =>
+        prev.map((u) => (u.uid === target.uid ? { ...u, role: nextRole } : u))
+      );
+      showNotice(
+        'ok',
+        nextRole === 'moderator'
+          ? tr(
+              `تم منح ${target.displayName} صلاحية مشرف (نشر مانغا وحظر فقط).`,
+              `Granted ${target.displayName} moderator role (publish manga & ban only).`
+            )
+          : tr(
+              `تمت إزالة صلاحية الإشراف عن ${target.displayName}.`,
+              `Revoked moderator role from ${target.displayName}.`
+            )
+      );
+    } catch (err) {
+      showNotice('err', reportFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`, lang));
+    } finally {
+      setUpdatingRoleUid(null);
+    }
+  };
+
+  const openNotificationComposer = (target: UserProfile, defaultType: NotificationType = 'warning') => {
+    if (!isExclusiveOwner) return;
+    setNotifyTarget(target);
+    setNotifyType(defaultType);
+    if (defaultType === 'warning') {
+      setNotifyTitle(tr('إنذار إداري', 'Administrative Warning'));
+      setNotifyMessage(
+        tr(
+          'يرجى الالتزام بقوانين منصة X-Manga لتجنب تقييد أو حظر حسابك.',
+          'Please follow X-Manga platform guidelines to avoid account restriction or suspension.'
+        )
+      );
+    } else {
+      setNotifyTitle(tr('إشعار من الإدارة', 'Notice from Admin'));
+      setNotifyMessage('');
+    }
+  };
+
+  const handleSendUserNotification = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!isExclusiveOwner || !notifyTarget) return;
+
+    const cleanTitle = clampText(notifyTitle, BLUEPRINT_LIMITS.notificationTitleMax);
+    const cleanMessage = clampText(notifyMessage, BLUEPRINT_LIMITS.notificationMessageMax);
+    if (!cleanTitle || !cleanMessage) {
+      showNotice(
+        'err',
+        tr('يرجى كتابة عنوان ونص الإشعار أو الإنذار.', 'Please enter both title and message.')
+      );
+      return;
+    }
+
+    const actorUid = auth.currentUser?.uid || userProfile.uid;
+    const senderName =
+      clampText(userProfile.displayName || 'إدارة X-Manga', BLUEPRINT_LIMITS.displayNameMax) ||
+      'إدارة X-Manga';
+    const notifId = generateSafeId('ntf');
+
+    setSendingNotification(true);
+    try {
+      await setDoc(doc(db, 'users', notifyTarget.uid, 'notifications', notifId), {
+        id: notifId,
+        userId: notifyTarget.uid,
+        type: notifyType,
+        title: cleanTitle,
+        message: cleanMessage,
+        read: false,
+        senderId: actorUid,
+        senderName,
+        createdAt: serverTimestamp(),
+      });
+      showNotice(
+        'ok',
+        notifyType === 'warning'
+          ? tr(`تم إرسال الإنذار إلى ${notifyTarget.displayName} بنجاح.`, `Warning sent to ${notifyTarget.displayName}.`)
+          : tr(`تم إرسال الإشعار إلى ${notifyTarget.displayName} بنجاح.`, `Notification sent to ${notifyTarget.displayName}.`)
+      );
+      setNotifyTarget(null);
+      setNotifyTitle('');
+      setNotifyMessage('');
+    } catch (err) {
+      showNotice(
+        'err',
+        reportFirestoreError(
+          err,
+          OperationType.WRITE,
+          `users/${notifyTarget.uid}/notifications/${notifId}`,
+          lang
+        )
+      );
+    } finally {
+      setSendingNotification(false);
     }
   };
 
@@ -1286,7 +1480,7 @@ export function AdminDashboard({
     });
   }, [mangas, seriesSearch, lang]);
 
-  const navItems: { id: AdminSection; label: string; icon: typeof BarChart3; badge?: number }[] = [
+  const allNavItems: { id: AdminSection; label: string; icon: typeof BarChart3; badge?: number }[] = [
     { id: 'analytics', label: tr('الإحصائيات الحقيقية', 'Real Analytics'), icon: BarChart3 },
     {
       id: 'reports',
@@ -1300,18 +1494,22 @@ export function AdminDashboard({
     { id: 'ads', label: tr('رابط الإعلان (4 أزرار)', 'Ad Link (4 Buttons)'), icon: Link2 },
   ];
 
-  if (!isExclusiveOwner) {
+  const navItems = isExclusiveOwner
+    ? allNavItems
+    : allNavItems.filter((item) => item.id === 'mangas' || item.id === 'users');
+
+  if (!canAccessPanel) {
     return (
       <div className="max-w-xl mx-auto px-4 py-16">
         <div className="bg-[#121216] border border-rose-500/40 rounded-2xl p-6 text-center space-y-3">
           <ShieldAlert className="w-10 h-10 text-rose-400 mx-auto" />
           <h2 className="font-display text-lg font-bold text-white">
-            {tr('لوحة التحكم مقيدة للمالك فقط', 'Owner-Only Dashboard')}
+            {tr('لوحة التحكم مقيدة للمالك والمشرفين المصرح لهم', 'Restricted Control Panel')}
           </h2>
           <p className="text-sm text-zinc-400">
             {tr(
-              `هذه اللوحة مخصصة حصرياً لحساب المالك: ${ADMIN_ROOT_EMAIL}`,
-              `This dashboard is restricted exclusively to the owner account: ${ADMIN_ROOT_EMAIL}`
+              `هذه اللوحة مخصصة لحساب المالك (${ADMIN_ROOT_EMAIL}) أو المشرفين النشطين.`,
+              `This panel is restricted to the owner (${ADMIN_ROOT_EMAIL}) or active moderators.`
             )}
           </p>
         </div>
@@ -1325,11 +1523,19 @@ export function AdminDashboard({
         {/* Sidebar Navigation */}
         <aside className="w-full lg:w-64 shrink-0 space-y-4">
           <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 space-y-3">
-            <div className="border-b border-zinc-800 pb-3">
+            <div className="border-b border-zinc-800 pb-3 space-y-1">
               <div className="font-display text-base font-bold text-white">
-                {tr('مركز قيادة X-Manga', 'X-Manga Command Center')}
+                {isExclusiveOwner
+                  ? tr('مركز قيادة X-Manga', 'X-Manga Command Center')
+                  : tr('لوحة المشرف', 'Moderator Panel')}
               </div>
-              <div className="text-xs text-zinc-400 truncate mt-0.5">{userProfile.email}</div>
+              <div className="text-xs text-zinc-400 truncate">{userProfile.email}</div>
+              {!isExclusiveOwner && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-950/60 border border-blue-500/40 text-[11px] font-bold text-blue-300">
+                  <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tr('مشرف: نشر مانغا وحظر فقط', 'Mod: Publish & Ban Only')}</span>
+                </div>
+              )}
             </div>
 
             <nav className="space-y-1.5">
@@ -1368,7 +1574,7 @@ export function AdminDashboard({
             </nav>
           </div>
 
-          {isSeedPreview && (
+          {isExclusiveOwner && isSeedPreview && (
             <div className="bg-[#101218] border border-blue-500/40 rounded-2xl p-4 space-y-3">
               <div className="text-xs font-bold text-blue-300">
                 {tr('قاعدة البيانات فارغة حالياً', 'Database is currently empty')}
@@ -1409,74 +1615,121 @@ export function AdminDashboard({
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400">
-                  {tr(
-                    'كل أدوات النشر وإدارة الفصول والإعلانات ومزامنة الإحصائيات جاهزة بنقرة واحدة — التعليقات مقفولة دائماً.',
-                    'Publishing, chapters, ad links, and real stats sync ready in one click — comments are permanently locked.'
-                  )}
+                  {isExclusiveOwner
+                    ? tr(
+                        'كل أدوات النشر وإدارة الفصول والإعلانات ومزامنة الإحصائيات جاهزة بنقرة واحدة — التعليقات مقفولة دائماً.',
+                        'Publishing, chapters, ad links, and real stats sync ready in one click — comments are permanently locked.'
+                      )
+                    : tr(
+                        'صلاحيات المشرف: يمكنك نشر المانغا والفصول وحظر القرّاء المخالفين فقط.',
+                        'Moderator permissions: you can publish manga/chapters and ban normal reader accounts only.'
+                      )}
                 </p>
               </div>
               <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#07090F] border border-blue-500/40 text-xs font-bold text-blue-300 whitespace-nowrap">
                 <Lock className="w-3.5 h-3.5" />
-                <span>{tr('التعليقات مقفولة دائماً', 'Comments Permanently Locked')}</span>
+                <span>
+                  {isExclusiveOwner
+                    ? tr('التعليقات مقفولة دائماً', 'Comments Permanently Locked')
+                    : tr('صلاحية مشرف محدودة', 'Scoped Moderator Access')}
+                </span>
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  resetMangaForm();
-                  setSection('mangas');
-                  setTimeout(() => mangaFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
-                }}
-                className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4 shrink-0" />
-                <span>{tr('نشر عمل جديد', 'New Series')}</span>
-              </button>
+            {isExclusiveOwner ? (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMangaForm();
+                    setSection('mangas');
+                    setTimeout(() => mangaFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>{tr('نشر عمل جديد', 'New Series')}</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setSection('mangas');
-                  setTimeout(() => publishedSeriesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
-                }}
-                className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
-              >
-                <Layers className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>{tr('إدارة الفصول', 'Chapters')}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection('mangas');
+                    setTimeout(() => publishedSeriesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Layers className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{tr('إدارة الفصول', 'Chapters')}</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setSection('reports')}
-                className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
-              >
-                <Flag className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>
-                  {tr('البلاغات', 'Reports')} ({pendingReportsCount})
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('reports')}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Flag className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>
+                    {tr('البلاغات', 'Reports')} ({pendingReportsCount})
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setSection('ads')}
-                className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
-              >
-                <Link2 className="w-4 h-4 text-blue-400 shrink-0" />
-                <span>{tr('الإعلانات والأزرار', 'Ads & Buttons')}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('ads')}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Link2 className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{tr('الإعلانات والأزرار', 'Ads & Buttons')}</span>
+                </button>
 
-              <button
-                type="button"
-                disabled={syncingStats || isSeedPreview}
-                onClick={() => void handleRecalculateRealStats(false)}
-                className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
-              >
-                <RefreshCw className={`w-4 h-4 text-blue-400 shrink-0 ${syncingStats ? 'animate-spin' : ''}`} />
-                <span>{tr('مزامنة سريعة', 'Quick Sync')}</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={syncingStats || isSeedPreview}
+                  onClick={() => void handleRecalculateRealStats(false)}
+                  className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 text-blue-400 shrink-0 ${syncingStats ? 'animate-spin' : ''}`} />
+                  <span>{tr('مزامنة سريعة', 'Quick Sync')}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMangaForm();
+                    setSection('mangas');
+                    setTimeout(() => mangaFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>{tr('نشر عمل جديد', 'New Series')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection('mangas');
+                    setTimeout(() => publishedSeriesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Layers className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{tr('إدارة الفصول', 'Chapters')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSection('users')}
+                  className="inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Users className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{tr('حظر المستخدمين', 'Ban Users')}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {statusNotice && (
@@ -2514,35 +2767,37 @@ export function AdminDashboard({
                             >
                               <Edit3 className="w-4 h-4 text-blue-400" />
                             </button>
-                            {confirmDeleteMangaId === m.id ? (
-                              <div className="inline-flex items-center gap-1.5">
+                            {isExclusiveOwner && (
+                              confirmDeleteMangaId === m.id ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={deletingMangaId === m.id}
+                                    onClick={() => handleDeleteManga(m.id)}
+                                    className="px-3 py-1.5 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-xs font-bold text-white transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                                  >
+                                    {deletingMangaId === m.id
+                                      ? tr('جاري الحذف...', 'Deleting...')
+                                      : tr('تأكيد الحذف', 'Confirm Delete')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteMangaId(null)}
+                                    className="px-3 py-1.5 min-h-[38px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-200 transition-all cursor-pointer whitespace-nowrap"
+                                  >
+                                    {tr('إلغاء', 'Cancel')}
+                                  </button>
+                                </div>
+                              ) : (
                                 <button
                                   type="button"
-                                  disabled={deletingMangaId === m.id}
-                                  onClick={() => handleDeleteManga(m.id)}
-                                  className="px-3 py-1.5 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-xs font-bold text-white transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                                  onClick={() => setConfirmDeleteMangaId(m.id)}
+                                  className="p-2 min-w-[38px] min-h-[38px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-300 hover:text-blue-300 transition-all cursor-pointer"
+                                  title={tr('حذف', 'Delete')}
                                 >
-                                  {deletingMangaId === m.id
-                                    ? tr('جاري الحذف...', 'Deleting...')
-                                    : tr('تأكيد الحذف', 'Confirm Delete')}
+                                  <Trash2 className="w-4 h-4" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteMangaId(null)}
-                                  className="px-3 py-1.5 min-h-[38px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-200 transition-all cursor-pointer whitespace-nowrap"
-                                >
-                                  {tr('إلغاء', 'Cancel')}
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteMangaId(m.id)}
-                                className="p-2 min-w-[38px] min-h-[38px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-300 hover:text-blue-300 transition-all cursor-pointer"
-                                title={tr('حذف', 'Delete')}
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              )
                             )}
                           </div>
                         </div>
@@ -2598,7 +2853,7 @@ export function AdminDashboard({
                     </div>
                   </div>
 
-                  <form onSubmit={handleSaveChapter} className="space-y-5">
+                  <form onSubmit={handleSaveChapter} noValidate className="space-y-5">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div className="space-y-1.5">
                         <label className="text-xs font-semibold text-zinc-300">
@@ -2606,48 +2861,107 @@ export function AdminDashboard({
                         </label>
                         <input
                           type="number"
-                          step="0.5"
+                          step="any"
                           min="0"
-                          required
                           value={chapterNumber}
-                          onChange={(e) => setChapterNumber(e.target.value)}
+                          onChange={(e) => {
+                            setChapterNumber(e.target.value);
+                            setChapterFormError(null);
+                          }}
                           className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#07090F] border border-zinc-800 focus:border-blue-500 focus:outline-none text-sm font-mono text-white"
                         />
                       </div>
                       <div className="sm:col-span-2 space-y-1.5">
                         <label className="text-xs font-semibold text-zinc-300">
-                          {tr('عنوان الفصل', 'Chapter Title')}
+                          {tr('عنوان الفصل (اختياري)', 'Chapter Title (optional)')}
                         </label>
                         <input
                           type="text"
-                          required
                           maxLength={BLUEPRINT_LIMITS.titleMax}
                           value={chapterTitle}
-                          onChange={(e) => setChapterTitle(e.target.value)}
-                          placeholder={tr('مثال: المواجهة الحاسمة', 'e.g. The Final Clash')}
+                          onChange={(e) => {
+                            setChapterTitle(e.target.value);
+                            setChapterFormError(null);
+                          }}
+                          placeholder={tr('مثال: المواجهة الحاسمة (أو يُترك فارغاً للاسم التلقائي)', 'e.g. The Final Clash (auto-filled if empty)')}
                           className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#07090F] border border-zinc-800 focus:border-blue-500 focus:outline-none text-sm text-white"
                         />
                       </div>
                     </div>
 
+                    {isSeedPreview && (
+                      <div className="rounded-xl bg-blue-950/40 border border-blue-500/50 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-200">
+                        <span>
+                          {tr(
+                            'هذه المانغا في وضع المعاينة الأولية. انشر المكتبة في قاعدة البيانات أولاً لتفعيل رفع الفصول.',
+                            'This series is in starter preview mode. Publish the starter library first to save chapters.'
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={seeding}
+                          onClick={() => void handleSeedInitialCatalog()}
+                          className="px-3.5 py-1.5 min-h-[34px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white font-bold transition-all cursor-pointer disabled:opacity-60"
+                        >
+                          {seeding
+                            ? tr('جاري التفعيل...', 'Publishing...')
+                            : tr('تفعيل المكتبة الآن', 'Enable Library Now')}
+                        </button>
+                      </div>
+                    )}
+
                     <ChapterPagesScheduler
                       mangaId={selectedMangaForChapters.id}
                       chapterKey={editingChapterId || `ch_${chapterNumber.replace(/[^0-9a-zA-Z_-]/g, '_') || 'new'}`}
                       pages={scheduledPages}
-                      onChange={setScheduledPages}
+                      onChange={(next) => {
+                        setScheduledPages(next);
+                        setChapterFormError(null);
+                        setChapterFormSuccess(null);
+                      }}
+                      onUploadingChange={setUploadingChapterPages}
                       isArabic={isArabic}
                       onNotify={showNotice}
                     />
 
+                    {chapterFormSuccess && (
+                      <div
+                        role="status"
+                        className="rounded-xl bg-emerald-950/40 border border-emerald-500/50 px-4 py-3 text-xs font-semibold text-emerald-200"
+                      >
+                        {chapterFormSuccess}
+                      </div>
+                    )}
+
+                    {chapterFormError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl bg-red-950/40 border border-red-500/50 px-4 py-3 text-xs font-semibold text-red-200"
+                      >
+                        {chapterFormError}
+                      </div>
+                    )}
+
                     <button
                       type="submit"
-                      disabled={savingChapter}
+                      disabled={savingChapter || uploadingChapterPages}
                       className="inline-flex items-center gap-2 px-6 py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-sm font-bold shadow-sm shadow-blue-950/60 transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
                     >
-                      <Plus className="w-4 h-4" />
+                      {savingChapter || uploadingChapterPages ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Plus className="w-4 h-4" />
+                      )}
                       <span>
-                        {savingChapter
-                          ? tr('جاري الحفظ...', 'Saving...')
+                        {uploadingChapterPages
+                          ? tr('جاري تجهيز الصور...', 'Optimizing images...')
+                          : savingChapter
+                          ? chapterUploadProgress && chapterUploadProgress.total > 0
+                            ? tr(
+                                `جاري رفع الفصل (${chapterUploadProgress.done}/${chapterUploadProgress.total})...`,
+                                `Uploading chapter (${chapterUploadProgress.done}/${chapterUploadProgress.total})...`
+                              )
+                            : tr('جاري الحفظ...', 'Saving...')
                           : editingChapterId
                           ? tr(
                               `حفظ تعديل الفصل (${scheduledPages.length} صفحة)`,
@@ -2689,22 +3003,38 @@ export function AdminDashboard({
                             <button
                               type="button"
                               onClick={() => {
-                                setEditingChapterId(ch.id);
-                                setChapterNumber(String(ch.number));
-                                setChapterTitle(ch.title);
-                                setScheduledPages(
-                                  ch.pages.map((url, idx) => ({
-                                    uid: `edit_${ch.id}_${idx}`,
-                                    url,
-                                    name:
-                                      url.split('?')[0].split('/').pop() ||
-                                      `page_${String(idx + 1).padStart(2, '0')}.jpg`,
-                                  }))
-                                );
-                                chapterManagerRef.current?.scrollIntoView({
-                                  behavior: 'smooth',
-                                  block: 'start',
-                                });
+                                void (async () => {
+                                  setEditingChapterId(ch.id);
+                                  setChapterNumber(String(ch.number));
+                                  setChapterTitle(ch.title);
+                                  chapterManagerRef.current?.scrollIntoView({
+                                    behavior: 'smooth',
+                                    block: 'start',
+                                  });
+                                  try {
+                                    const resolved = await resolveChapterPages(
+                                      selectedMangaForChapters.id,
+                                      ch.id,
+                                      ch.pages
+                                    );
+                                    setScheduledPages(
+                                      resolved.map((url, idx) => ({
+                                        uid: `edit_${ch.id}_${idx}`,
+                                        url,
+                                        name:
+                                          url.startsWith('data:') || url.startsWith('chunk://')
+                                            ? `page_${String(idx + 1).padStart(2, '0')}.jpg`
+                                            : url.split('?')[0].split('/').pop() ||
+                                              `page_${String(idx + 1).padStart(2, '0')}.jpg`,
+                                      }))
+                                    );
+                                  } catch {
+                                    showNotice(
+                                      'err',
+                                      tr('تعذر تحميل صفحات هذا الفصل.', 'Could not load chapter pages.')
+                                    );
+                                  }
+                                })();
                               }}
                               className="px-3 py-1.5 min-h-[34px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-xs font-semibold text-zinc-200 hover:text-white transition-all cursor-pointer"
                             >
@@ -2755,10 +3085,15 @@ export function AdminDashboard({
                     {tr('إدارة المستخدمين', 'User Management')}
                   </h2>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    {tr(
-                      'إدارة حسابات القرّاء (حظر أو تفعيل). صلاحيات لوحة التحكم حصرية لحساب المالك فقط.',
-                      'Moderate reader accounts (ban or restore). Admin privileges are strictly exclusive to the owner account.'
-                    )}
+                    {isExclusiveOwner
+                      ? tr(
+                          'حظر/فك حظر الحسابات، منح أو سحب إشراف (نشر مانغا وحظر فقط)، وإرسال إنذارات أو إشعارات مباشرة للمستخدمين.',
+                          'Ban/unban accounts, grant/revoke moderator role (publish manga & ban only), and send direct warnings or notifications.'
+                        )
+                      : tr(
+                          'صلاحية المشرف: يمكنك حظر أو فك حظر حسابات القرّاء العاديين المخالفين فقط.',
+                          'Moderator permissions: you can ban or unban normal reader accounts only.'
+                        )}
                   </p>
                 </div>
                 <input
@@ -2769,6 +3104,146 @@ export function AdminDashboard({
                   className="min-h-[40px] px-3.5 rounded-xl bg-[#07090F] border border-zinc-800 text-sm text-white w-full sm:w-64 focus:border-blue-500 focus:outline-none"
                 />
               </div>
+
+              {/* Owner-only Direct Warning / Notification Composer Modal */}
+              {isExclusiveOwner && notifyTarget && (
+                <div className="rounded-2xl bg-[#07090F] border border-blue-500/60 p-4 sm:p-5 space-y-4">
+                  <div className="flex items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-sm font-bold text-white">
+                        <Bell className="w-4 h-4 text-blue-400 shrink-0" />
+                        <span className="truncate">
+                          {tr('إرسال إشعار / إنذار إلى:', 'Send Notice / Warning to:')}{' '}
+                          <span className="text-blue-400">{notifyTarget.displayName}</span>
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400 truncate mt-0.5">
+                        {notifyTarget.email}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNotifyTarget(null)}
+                      aria-label={tr('إغلاق', 'Close')}
+                      className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-[#101218] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-zinc-300 hover:text-white cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSendUserNotification} className="space-y-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNotifyType('warning')}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                          notifyType === 'warning'
+                            ? 'bg-blue-600 border-blue-500 text-white'
+                            : 'bg-[#101218] border-zinc-800 text-zinc-300 hover:border-blue-500/60'
+                        }`}
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>{tr('إنذار رسمي', 'Warning')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setNotifyType('notice')}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                          notifyType === 'notice'
+                            ? 'bg-blue-600 border-blue-500 text-white'
+                            : 'bg-[#101218] border-zinc-800 text-zinc-300 hover:border-blue-500/60'
+                        }`}
+                      >
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>{tr('إشعار إداري', 'Notice')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNotifyType('warning');
+                          setNotifyTitle(tr('تحذير أخير قبل الحظر', 'Final Warning Before Ban'));
+                          setNotifyMessage(
+                            tr(
+                              'لقد رصدنا مخالفة لقوانين المنصة. تكرار المخالفة سيؤدي إلى حظر حسابك نهائياً.',
+                              'We detected a violation of platform rules. Repeating it will result in a permanent ban.'
+                            )
+                          );
+                        }}
+                        className="px-3 py-2 min-h-[38px] rounded-xl bg-[#101218] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-[11px] font-semibold text-blue-300 hover:text-white transition-all cursor-pointer"
+                      >
+                        {tr('قالب: تحذير أخير', 'Preset: Final Warning')}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNotifyType('notice');
+                          setNotifyTitle(tr('منح صلاحية مشرف', 'Moderator Role Granted'));
+                          setNotifyMessage(
+                            tr(
+                              'تم منحك صلاحية مشرف في X-Manga (نشر المانغا والفصول وحظر المستخدمين المخالفين فقط).',
+                              'You have been granted Moderator access on X-Manga (publish manga/chapters & ban violators only).'
+                            )
+                          );
+                        }}
+                        className="px-3 py-2 min-h-[38px] rounded-xl bg-[#101218] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-[11px] font-semibold text-blue-300 hover:text-white transition-all cursor-pointer"
+                      >
+                        {tr('قالب: إشعار ترقية مشرف', 'Preset: Moderator Notice')}
+                      </button>
+                    </div>
+
+                    <input
+                      type="text"
+                      required
+                      maxLength={BLUEPRINT_LIMITS.notificationTitleMax}
+                      value={notifyTitle}
+                      onChange={(e) => setNotifyTitle(e.target.value)}
+                      placeholder={tr('عنوان الإشعار أو الإنذار...', 'Notification or warning title...')}
+                      className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-sm text-white"
+                    />
+
+                    <textarea
+                      required
+                      rows={3}
+                      maxLength={BLUEPRINT_LIMITS.notificationMessageMax}
+                      value={notifyMessage}
+                      onChange={(e) => setNotifyMessage(e.target.value)}
+                      placeholder={tr('اكتب نص الإنذار أو الإشعار الذي سيصل للمستخدم...', 'Write the warning or notice message for this user...')}
+                      className="w-full p-3.5 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-sm text-white"
+                    />
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNotifyTarget(null)}
+                        className="px-4 py-2 min-h-[40px] rounded-xl bg-[#101218] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        {tr('إلغاء', 'Cancel')}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={sendingNotification}
+                        className="inline-flex items-center gap-2 px-5 py-2 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-xs font-bold text-white transition-all cursor-pointer disabled:opacity-60"
+                      >
+                        {sendingNotification ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {sendingNotification
+                            ? tr('جاري الإرسال...', 'Sending...')
+                            : notifyType === 'warning'
+                            ? tr('إرسال الإنذار الآن', 'Send Warning Now')
+                            : tr('إرسال الإشعار الآن', 'Send Notification Now')}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
 
               {usersLoading ? (
                 <div className="py-8 text-center text-sm text-zinc-400">
@@ -2794,6 +3269,8 @@ export function AdminDashboard({
                       {filteredUsers.map((u) => {
                         const isRoot =
                           u.email.trim().toLowerCase() === ADMIN_ROOT_EMAIL.toLowerCase();
+                        const isMod = !isRoot && u.role === 'moderator';
+                        const canModBan = isExclusiveOwner || (!isRoot && u.role === 'reader');
                         return (
                           <tr key={u.uid} className="hover:bg-zinc-900/40">
                             <td className="py-3 px-4 font-semibold text-white">{u.displayName}</td>
@@ -2803,6 +3280,11 @@ export function AdminDashboard({
                                 <span className="inline-flex items-center gap-1 text-blue-400 font-semibold">
                                   <ShieldCheck className="w-3.5 h-3.5" />
                                   {tr('المالك الحصري', 'Exclusive Owner')}
+                                </span>
+                              ) : isMod ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-blue-950/60 border border-blue-500/40 text-blue-300 font-semibold">
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  {tr('مشرف (نشر + حظر)', 'Mod (Publish + Ban)')}
                                 </span>
                               ) : (
                                 <span className="text-zinc-400">{tr('قارئ', 'Reader')}</span>
@@ -2825,17 +3307,56 @@ export function AdminDashboard({
                                   {tr('الحساب الرئيسي محمي', 'Protected Owner Account')}
                                 </span>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleUserBan(u)}
-                                  className={`px-3.5 py-1.5 min-h-[36px] rounded-xl border text-xs font-bold transition-all cursor-pointer ${
-                                    u.status === 'active'
-                                      ? 'bg-[#07090F] hover:bg-blue-950/60 border-blue-500/50 text-blue-300 hover:text-white'
-                                      : 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white'
-                                  }`}
-                                >
-                                  {u.status === 'active' ? tr('حظر', 'Ban') : tr('فك الحظر', 'Unban')}
-                                </button>
+                                <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                  {isExclusiveOwner && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={updatingRoleUid === u.uid}
+                                        onClick={() => void handleToggleModeratorRole(u)}
+                                        className={`inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] rounded-xl border text-xs font-bold transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                                          isMod
+                                            ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white'
+                                            : 'bg-[#07090F] hover:bg-blue-950/60 border-blue-500/50 text-blue-300 hover:text-white'
+                                        }`}
+                                      >
+                                        <UserCheck className="w-3.5 h-3.5" />
+                                        <span>
+                                          {isMod
+                                            ? tr('إزالة الإشراف', 'Revoke Mod')
+                                            : tr('إعطاء مشرف', 'Make Mod')}
+                                        </span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => openNotificationComposer(u, 'warning')}
+                                        className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-blue-500/50 text-blue-300 hover:text-white text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
+                                      >
+                                        <Bell className="w-3.5 h-3.5" />
+                                        <span>{tr('إرسال إنذار / إشعار', 'Warn / Notify')}</span>
+                                      </button>
+                                    </>
+                                  )}
+
+                                  {canModBan ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleUserBan(u)}
+                                      className={`px-3.5 py-1.5 min-h-[36px] rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                                        u.status === 'active'
+                                          ? 'bg-[#07090F] hover:bg-blue-950/60 border-blue-500/50 text-blue-300 hover:text-white'
+                                          : 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white'
+                                      }`}
+                                    >
+                                      {u.status === 'active' ? tr('حظر', 'Ban') : tr('فك الحظر', 'Unban')}
+                                    </button>
+                                  ) : (
+                                    <span className="text-xs text-zinc-500">
+                                      {tr('مشرف محمي', 'Protected Mod')}
+                                    </span>
+                                  )}
+                                </div>
                               )}
                             </td>
                           </tr>

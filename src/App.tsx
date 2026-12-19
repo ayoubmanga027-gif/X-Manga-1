@@ -15,8 +15,10 @@ import {
   getDocs,
   increment,
   limit,
+  onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -24,6 +26,7 @@ import {
 } from 'firebase/firestore';
 import {
   Award,
+  Bell,
   Bookmark,
   BookOpen,
   BookmarkX,
@@ -31,6 +34,7 @@ import {
   FileText,
   LogOut,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -45,6 +49,7 @@ import { MangaCard } from './components/MangaCard';
 import { MangaDetailView } from './components/MangaDetailView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { ActiveTab, Navbar } from './components/Navbar';
+import { NotificationsModal } from './components/NotificationsModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SafeImage } from './components/SafeImage';
 import { SideControlDrawer } from './components/SideControlDrawer';
@@ -68,6 +73,7 @@ import {
   MangaLike,
   MangaRating,
   ReactionType,
+  UserNotification,
   UserProfile,
 } from './types';
 import {
@@ -75,6 +81,7 @@ import {
   normalizeButtonSettings,
   normalizeChapter,
   normalizeManga,
+  normalizeUserNotification,
   normalizeUserProfile,
 } from './utils/normalize';
 import {
@@ -125,6 +132,8 @@ export default function App() {
   const [userReactions, setUserReactions] = useState<Record<string, ReactionType>>({});
   const [userRatings, setUserRatings] = useState<Record<string, number>>({});
   const [bookmarkedIds, setBookmarkedIds] = useState<Record<string, boolean>>({});
+  const [notifications, setNotifications] = useState<UserNotification[]>([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [readingHistory, setReadingHistory] = useState<ReadingHistoryMap>(() =>
     loadReadingHistory()
   );
@@ -137,11 +146,19 @@ export default function App() {
     }, 3200);
   }, []);
 
-  // Admin Dashboard restricted exclusively to root owner email ayoubmanga027@gmail.com
+  // Owner dashboard (full access) + active Moderator panel (publish manga & ban readers only)
   const isAdmin = useMemo(() => {
     if (!firebaseUser || !firebaseUser.emailVerified || !firebaseUser.email) return false;
     return firebaseUser.email.toLowerCase() === ADMIN_ROOT_EMAIL.toLowerCase();
   }, [firebaseUser]);
+
+  const isModerator = useMemo(() => {
+    if (isAdmin) return false;
+    if (!firebaseUser || !firebaseUser.emailVerified || !userProfile) return false;
+    return userProfile.role === 'moderator' && userProfile.status === 'active';
+  }, [isAdmin, firebaseUser, userProfile]);
+
+  const canAccessPanel = isAdmin || isModerator;
 
   // Complete Google Sign-In redirect flow if popup fell back to redirect
   useEffect(() => {
@@ -180,6 +197,7 @@ export default function App() {
         setBookmarkedIds({});
         setUserReactions({});
         setUserRatings({});
+        setNotifications([]);
         setAuthReady(true);
         return;
       }
@@ -340,9 +358,40 @@ export default function App() {
     void loadUserBookmarks();
   }, [authReady, firebaseUser]);
 
+  // 3B. Real-time user notifications & admin warnings listener
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      setNotifications([]);
+      return;
+    }
+    const uid = firebaseUser.uid;
+    const notifQuery = query(
+      collection(db, 'users', uid, 'notifications'),
+      orderBy('createdAt', 'desc'),
+      limit(30)
+    );
+    const unsubscribe = onSnapshot(
+      notifQuery,
+      (snap) => {
+        setNotifications(
+          snap.docs.map((d) =>
+            normalizeUserNotification(d.id, uid, d.data() as Record<string, unknown>)
+          )
+        );
+      },
+      (err) => {
+        reportFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`, langRef.current);
+      }
+    );
+    return unsubscribe;
+  }, [authReady, firebaseUser]);
+
+  const mangaIdsKey = useMemo(() => mangas.map((m) => m.id).join(','), [mangas]);
+
   useEffect(() => {
     if (!authReady || !firebaseUser || isSeedPreview || mangas.length === 0) return;
     const uid = firebaseUser.uid;
+    const snapshotMangas = mangas;
     let active = true;
 
     async function loadUserInteractions() {
@@ -350,9 +399,9 @@ export default function App() {
       const rateMap: Record<string, number> = {};
       const chunkSize = 12;
 
-      for (let i = 0; i < mangas.length; i += chunkSize) {
+      for (let i = 0; i < snapshotMangas.length; i += chunkSize) {
         if (!active) return;
-        const slice = mangas.slice(i, i + chunkSize);
+        const slice = snapshotMangas.slice(i, i + chunkSize);
         const results = await Promise.all(
           slice.map(async (m) => {
             try {
@@ -386,7 +435,8 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authReady, firebaseUser, isSeedPreview, mangas]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, firebaseUser, isSeedPreview, mangaIdsKey]);
 
   const handleSignIn = async () => {
     setAuthLoading(true);
@@ -545,7 +595,7 @@ export default function App() {
   };
 
   const handleRate = async (manga: MangaItem, stars: number) => {
-    if (!firebaseUser || !userProfile) {
+    if (!firebaseUser) {
       showToast(
         isArabic
           ? 'سجّل الدخول بحساب Google لتقييم المانغا.'
@@ -554,7 +604,7 @@ export default function App() {
       await handleSignIn();
       return;
     }
-    if (userProfile.status === 'banned') {
+    if (userProfile?.status === 'banned') {
       showToast(
         isArabic ? 'حسابك محظور حالياً من التقييم.' : 'Your account is restricted from rating.'
       );
@@ -575,64 +625,100 @@ export default function App() {
 
     const cleanStars = Math.min(5, Math.max(1, Math.trunc(stars)));
     const uid = firebaseUser.uid;
-    const prevRating = userRatings[manga.id] ?? null;
-    if (prevRating === cleanStars) return;
-
     const ratingRef = doc(db, 'mangas', manga.id, 'ratings', uid);
     const mangaRef = doc(db, 'mangas', manga.id);
 
     try {
-      const batch = writeBatch(db);
-      if (prevRating === null) {
-        batch.set(ratingRef, {
-          userId: uid,
-          mangaId: manga.id,
+      const outcome = await runTransaction(db, async (tx) => {
+        const [mangaSnap, ratingSnap] = await Promise.all([tx.get(mangaRef), tx.get(ratingRef)]);
+        if (!mangaSnap.exists()) {
+          throw new Error('not-found');
+        }
+        const mData = mangaSnap.data() as Record<string, unknown>;
+        if (mData.allowRatings === false) {
+          throw new Error('ratings-disabled');
+        }
+
+        const currentSum =
+          typeof mData.ratingSum === 'number' && Number.isFinite(mData.ratingSum)
+            ? Math.max(0, Math.trunc(mData.ratingSum))
+            : 0;
+        const currentCount =
+          typeof mData.ratingCount === 'number' && Number.isFinite(mData.ratingCount)
+            ? Math.max(0, Math.trunc(mData.ratingCount))
+            : 0;
+
+        if (!ratingSnap.exists()) {
+          const nextSum = currentSum + cleanStars;
+          const nextCount = currentCount + 1;
+          tx.set(ratingRef, {
+            userId: uid,
+            mangaId: manga.id,
+            rating: cleanStars,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(mangaRef, {
+            ratingSum: nextSum,
+            ratingCount: nextCount,
+          });
+          return { mode: 'created' as const, nextSum, nextCount };
+        }
+
+        const oldStarsRaw = (ratingSnap.data() as { rating?: unknown })?.rating;
+        const oldStars =
+          typeof oldStarsRaw === 'number' && Number.isFinite(oldStarsRaw)
+            ? Math.min(5, Math.max(1, Math.trunc(oldStarsRaw)))
+            : cleanStars;
+
+        if (oldStars === cleanStars) {
+          return { mode: 'unchanged' as const, nextSum: currentSum, nextCount: currentCount };
+        }
+
+        const nextSum = Math.max(0, currentSum - oldStars + cleanStars);
+        tx.update(ratingRef, {
           rating: cleanStars,
-          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        batch.update(mangaRef, {
-          ratingSum: increment(cleanStars),
-          ratingCount: increment(1),
+        tx.update(mangaRef, {
+          ratingSum: nextSum,
         });
-        await batch.commit();
+        return { mode: 'updated' as const, nextSum, nextCount: currentCount };
+      });
 
-        setUserRatings((p) => ({ ...p, [manga.id]: cleanStars }));
-        const applyFirst = (m: MangaItem) => ({
-          ...m,
-          ratingSum: (m.ratingSum || 0) + cleanStars,
-          ratingCount: (m.ratingCount || 0) + 1,
-        });
-        setMangas((prev) => prev.map((m) => (m.id === manga.id ? applyFirst(m) : m)));
+      setUserRatings((p) => ({ ...p, [manga.id]: cleanStars }));
+      setMangas((prev) =>
+        prev.map((m) =>
+          m.id === manga.id
+            ? { ...m, ratingSum: outcome.nextSum, ratingCount: outcome.nextCount }
+            : m
+        )
+      );
+
+      if (outcome.mode === 'created') {
         showToast(
           isArabic
             ? `تم تسجيل تقييمك (${cleanStars} نجوم) بنجاح.`
             : `Your ${cleanStars}-star rating has been saved.`
         );
-      } else {
-        const delta = cleanStars - prevRating;
-        batch.update(ratingRef, {
-          rating: cleanStars,
-          updatedAt: serverTimestamp(),
-        });
-        batch.update(mangaRef, {
-          ratingSum: increment(delta),
-        });
-        await batch.commit();
-
-        setUserRatings((p) => ({ ...p, [manga.id]: cleanStars }));
-        const applyUpdate = (m: MangaItem) => ({
-          ...m,
-          ratingSum: Math.max(0, (m.ratingSum || 0) + delta),
-        });
-        setMangas((prev) => prev.map((m) => (m.id === manga.id ? applyUpdate(m) : m)));
+      } else if (outcome.mode === 'updated') {
         showToast(
           isArabic
             ? `تم تحديث تقييمك إلى ${cleanStars} نجوم.`
             : `Updated your rating to ${cleanStars} stars.`
         );
+      } else {
+        showToast(
+          isArabic
+            ? `تقييمك الحالي هو ${cleanStars} نجوم.`
+            : `Your rating is ${cleanStars} stars.`
+        );
       }
     } catch (err) {
+      if (err instanceof Error && err.message === 'ratings-disabled') {
+        showToast(isArabic ? 'التقييم معطل لهذا العمل.' : 'Ratings are disabled for this series.');
+        return;
+      }
       const readable = reportFirestoreError(
         err,
         OperationType.WRITE,
@@ -943,19 +1029,110 @@ export default function App() {
       ? 'View Details'
       : buttonSettings.heroDetailsBtnLabel;
 
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const latestUnreadWarning = useMemo(
+    () => notifications.find((n) => !n.read && n.type === 'warning') || null,
+    [notifications]
+  );
+
+  const handleMarkNotificationRead = async (notifId: string) => {
+    if (!firebaseUser) return;
+    try {
+      await updateDoc(doc(db, 'users', firebaseUser.uid, 'notifications', notifId), {
+        read: true,
+      });
+    } catch (err) {
+      showToast(
+        reportFirestoreError(
+          err,
+          OperationType.UPDATE,
+          `users/${firebaseUser.uid}/notifications/${notifId}`,
+          lang
+        )
+      );
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (!firebaseUser) return;
+    const unread = notifications.filter((n) => !n.read);
+    if (unread.length === 0) return;
+    try {
+      const batch = writeBatch(db);
+      unread.forEach((n) => {
+        batch.update(doc(db, 'users', firebaseUser.uid, 'notifications', n.id), {
+          read: true,
+        });
+      });
+      await batch.commit();
+    } catch (err) {
+      showToast(
+        reportFirestoreError(
+          err,
+          OperationType.UPDATE,
+          `users/${firebaseUser.uid}/notifications`,
+          lang
+        )
+      );
+    }
+  };
+
+  const handleDeleteNotification = async (notifId: string) => {
+    if (!firebaseUser) return;
+    try {
+      await deleteDoc(doc(db, 'users', firebaseUser.uid, 'notifications', notifId));
+    } catch (err) {
+      showToast(
+        reportFirestoreError(
+          err,
+          OperationType.DELETE,
+          `users/${firebaseUser.uid}/notifications/${notifId}`,
+          lang
+        )
+      );
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#09090B] text-zinc-50 pb-20 md:pb-0">
       <Navbar
         activeTab={activeTab}
         onSelectTab={selectTabAndReset}
         userProfile={userProfile}
-        isAdmin={isAdmin}
+        isAdmin={canAccessPanel}
         authLoading={authLoading}
         onSignIn={handleSignIn}
         onOpenSideDrawer={() => setSideDrawerOpen(true)}
+        unreadNotificationsCount={unreadNotificationsCount}
+        onOpenNotifications={() => setNotificationsOpen(true)}
       />
 
       <OfflineIndicator />
+
+      {latestUnreadWarning && (
+        <div className="bg-blue-950/70 border-b border-blue-500/50 px-4 py-2.5">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-blue-100 font-semibold min-w-0">
+              <ShieldAlert className="w-4 h-4 text-blue-400 shrink-0" />
+              <span className="truncate">
+                {isArabic ? 'إنذار من الإدارة:' : 'Admin Warning:'}{' '}
+                <strong className="text-white">{latestUnreadWarning.title}</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(true)}
+              className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-[11px] font-bold transition-all cursor-pointer shrink-0"
+            >
+              {isArabic ? 'عرض التفاصيل' : 'View Warning'}
+            </button>
+          </div>
+        </div>
+      )}
 
       <SideControlDrawer
         open={sideDrawerOpen}
@@ -963,11 +1140,20 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={selectTabAndReset}
         userProfile={userProfile}
-        isAdmin={isAdmin}
+        isAdmin={canAccessPanel}
         authLoading={authLoading}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
         onNotify={showToast}
+      />
+
+      <NotificationsModal
+        open={notificationsOpen}
+        notifications={notifications}
+        onClose={() => setNotificationsOpen(false)}
+        onMarkRead={(id) => void handleMarkNotificationRead(id)}
+        onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+        onDelete={(id) => void handleDeleteNotification(id)}
       />
 
       {toast && (
@@ -1024,7 +1210,7 @@ export default function App() {
             onToggleBookmark={handleToggleBookmark}
             onSignInPrompt={handleSignIn}
           />
-        ) : activeTab === 'admin' && isAdmin && userProfile ? (
+        ) : activeTab === 'admin' && canAccessPanel && userProfile ? (
           <AdminDashboard
             userProfile={userProfile}
             mangas={mangas}
@@ -1127,7 +1313,23 @@ export default function App() {
                     </span>
                   </button>
 
-                  {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setNotificationsOpen(true)}
+                    className="sm:col-span-2 flex items-center justify-between p-4 min-h-[52px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-sm font-semibold text-white transition-all cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Bell className="w-4 h-4 text-blue-400" />
+                      <span>{isArabic ? 'الإشعارات والإنذارات' : 'Notifications & Warnings'}</span>
+                    </span>
+                    <span className="font-mono-num text-xs text-blue-300">
+                      {unreadNotificationsCount > 0
+                        ? `${unreadNotificationsCount} ${isArabic ? 'جديد' : 'new'}`
+                        : notifications.length}
+                    </span>
+                  </button>
+
+                  {canAccessPanel && (
                     <button
                       type="button"
                       onClick={() => selectTabAndReset('admin')}
@@ -1136,7 +1338,11 @@ export default function App() {
                       <span className="flex items-center gap-2.5">
                         <ShieldCheck className="w-5 h-5" />
                         <span>
-                          {t.account.openAdmin} ({ADMIN_ROOT_EMAIL})
+                          {isAdmin
+                            ? `${t.account.openAdmin} (${ADMIN_ROOT_EMAIL})`
+                            : isArabic
+                            ? 'فتح لوحة المشرف (نشر مانغا وحظر فقط)'
+                            : 'Open Moderator Panel (Publish & Ban Only)'}
                         </span>
                       </span>
                     </button>
@@ -1259,14 +1465,20 @@ export default function App() {
                       >
                         <span>{heroDetailsLabel}</span>
                       </button>
-                      {isAdmin && (
+                      {canAccessPanel && (
                         <button
                           type="button"
                           onClick={() => setActiveTab('admin')}
                           className="inline-flex items-center gap-2 px-5 py-3 min-h-[46px] rounded-xl bg-[#07090F]/95 hover:bg-blue-950/70 border border-blue-500/60 text-blue-300 hover:text-white text-sm font-bold transition-all cursor-pointer whitespace-nowrap"
                         >
                           <ShieldCheck className="w-4 h-4" />
-                          <span>{t.hero.adminPanel}</span>
+                          <span>
+                            {isAdmin
+                              ? t.hero.adminPanel
+                              : isArabic
+                              ? 'لوحة المشرف'
+                              : 'Mod Panel'}
+                          </span>
                         </button>
                       )}
                     </div>

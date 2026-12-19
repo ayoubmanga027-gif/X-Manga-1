@@ -1,9 +1,10 @@
-export type UserRole = 'admin' | 'reader';
+export type UserRole = 'admin' | 'moderator' | 'reader';
 export type UserStatus = 'active' | 'banned';
 export type MangaStatus = 'ongoing' | 'completed' | 'hiatus';
 export type WorkType = 'manga' | 'manhwa' | 'manhua' | 'oneshot';
 export type AgeRating = 'all' | '13+' | '16+' | '18+';
 export type ReactionType = 'like' | 'love' | 'fire';
+export type NotificationType = 'warning' | 'notice';
 
 export interface UserProfile {
   uid: string;
@@ -14,6 +15,18 @@ export interface UserProfile {
   status: UserStatus;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface UserNotification {
+  id: string;
+  userId: string;
+  type: NotificationType;
+  title: string;
+  message: string;
+  read: boolean;
+  senderId: string;
+  senderName: string;
+  createdAt?: unknown;
 }
 
 export interface MangaItem {
