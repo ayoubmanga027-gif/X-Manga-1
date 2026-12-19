@@ -1,0 +1,537 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connectivity check endpoint used by startup testConnection()
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSafeExternalUrl(url) {
+      return url is string &&
+        url.size() >= 8 &&
+        url.size() <= 1024 &&
+        url.matches('^https?://[^\\s"\'<>`]+$');
+    }
+
+    function isOptionalSafeExternalUrl(url) {
+      return url is string && (url == '' || isSafeExternalUrl(url));
+    }
+
+    function isSafeMediaUrl(url) {
+      return url is string &&
+        url.size() >= 5 &&
+        url.size() <= 1024 &&
+        (
+          url.matches('^https?://[^\\s"\'<>`]+$') ||
+          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$')
+        );
+    }
+
+    function isRootAdminEmail() {
+      return isVerifiedUser() && request.auth.token.email == 'ayoubmanga027@gmail.com';
+    }
+
+    function isAdmin() {
+      return isRootAdminEmail() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
+      );
+    }
+
+    function isNotBanned() {
+      return isVerifiedUser() && (
+        isRootAdminEmail() ||
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        (!('photoUrl' in data) || isOptionalSafeExternalUrl(data.photoUrl)) &&
+        (data.role == 'reader' || data.role == 'admin') &&
+        (data.status == 'active' || data.status == 'banned') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidManga(data, mangaId) {
+      return data.keys().hasAll([
+          'id', 'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
+          'workType', 'releaseYear', 'ageRating', 'tags', 'status', 'featured',
+          'allowComments', 'allowRatings', 'watermarkEnabled', 'watermarkText',
+          'viewsCount', 'likesCount', 'commentsCount', 'chaptersCount',
+          'ratingSum', 'ratingCount', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
+          'workType', 'releaseYear', 'ageRating', 'tags', 'status', 'featured',
+          'allowComments', 'allowRatings', 'watermarkEnabled', 'watermarkText',
+          'viewsCount', 'likesCount', 'commentsCount', 'chaptersCount',
+          'ratingSum', 'ratingCount', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == mangaId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.author is string && data.author.size() >= 1 && data.author.size() <= 100 &&
+        data.studio is string && data.studio.size() <= 80 &&
+        data.synopsis is string && data.synopsis.size() >= 1 && data.synopsis.size() <= 2500 &&
+        isSafeMediaUrl(data.coverUrl) &&
+        data.genre is string && data.genre.size() >= 1 && data.genre.size() <= 60 &&
+        (data.workType == 'manga' || data.workType == 'manhwa' || data.workType == 'manhua' || data.workType == 'oneshot') &&
+        data.releaseYear is int && data.releaseYear >= 1950 && data.releaseYear <= 2035 &&
+        (data.ageRating == 'all' || data.ageRating == '13+' || data.ageRating == '16+' || data.ageRating == '18+') &&
+        data.tags is list && data.tags.size() <= 6 &&
+        (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() >= 1 && data.tags[0].size() <= 30)) &&
+        (data.status == 'ongoing' || data.status == 'completed' || data.status == 'hiatus') &&
+        data.featured is bool &&
+        data.allowComments is bool &&
+        data.allowRatings is bool &&
+        data.watermarkEnabled is bool &&
+        data.watermarkText is string && data.watermarkText.size() <= 40 &&
+        data.viewsCount is int && data.viewsCount >= 0 &&
+        data.likesCount is int && data.likesCount >= 0 &&
+        data.commentsCount is int && data.commentsCount >= 0 &&
+        data.chaptersCount is int && data.chaptersCount >= 0 &&
+        data.ratingSum is int && data.ratingSum >= 0 &&
+        data.ratingCount is int && data.ratingCount >= 0 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChapter(data, mangaId, chapterId) {
+      return data.keys().hasAll(['id', 'mangaId', 'number', 'title', 'pages', 'viewsCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'mangaId', 'number', 'title', 'pages', 'viewsCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == chapterId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        (data.number is int || data.number is float) && data.number >= 0 && data.number <= 99999 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.pages is list && data.pages.size() >= 1 && data.pages.size() <= 60 &&
+        isSafeMediaUrl(data.pages[0]) &&
+        data.viewsCount is int && data.viewsCount >= 0 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLike(data, mangaId, userId) {
+      return data.keys().hasAll(['userId', 'mangaId', 'reaction', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'mangaId', 'reaction', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        (data.reaction == 'like' || data.reaction == 'love' || data.reaction == 'fire') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRating(data, mangaId, userId) {
+      return data.keys().hasAll(['userId', 'mangaId', 'rating', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'mangaId', 'rating', 'createdAt', 'updatedAt']) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data, mangaId, commentId) {
+      return data.keys().hasAll(['id', 'mangaId', 'userId', 'authorName', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'mangaId', 'userId', 'authorName', 'authorPhoto', 'text', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.id == commentId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+        (!('authorPhoto' in data) || isOptionalSafeExternalUrl(data.authorPhoto)) &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 800 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId, mangaId) {
+      return data.keys().hasAll(['userId', 'mangaId', 'mangaTitle', 'coverUrl', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'mangaId', 'mangaTitle', 'coverUrl', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        isValidId(data.mangaId) &&
+        data.mangaId == mangaId &&
+        data.mangaTitle is string && data.mangaTitle.size() >= 1 && data.mangaTitle.size() <= 140 &&
+        isSafeMediaUrl(data.coverUrl) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdSettings(data) {
+      return data.keys().hasAll([
+          'enabled', 'primaryAdUrl',
+          'btn1Label', 'btn1Url',
+          'btn2Label', 'btn2Url',
+          'btn3Label', 'btn3Url',
+          'btn4Label', 'btn4Url',
+          'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'enabled', 'primaryAdUrl',
+          'btn1Label', 'btn1Url',
+          'btn2Label', 'btn2Url',
+          'btn3Label', 'btn3Url',
+          'btn4Label', 'btn4Url',
+          'updatedBy', 'updatedAt'
+        ]) &&
+        data.enabled is bool &&
+        isOptionalSafeExternalUrl(data.primaryAdUrl) &&
+        data.btn1Label is string && data.btn1Label.size() >= 1 && data.btn1Label.size() <= 40 &&
+        isOptionalSafeExternalUrl(data.btn1Url) &&
+        data.btn2Label is string && data.btn2Label.size() >= 1 && data.btn2Label.size() <= 40 &&
+        isOptionalSafeExternalUrl(data.btn2Url) &&
+        data.btn3Label is string && data.btn3Label.size() >= 1 && data.btn3Label.size() <= 40 &&
+        isOptionalSafeExternalUrl(data.btn3Url) &&
+        data.btn4Label is string && data.btn4Label.size() >= 1 && data.btn4Label.size() <= 40 &&
+        isOptionalSafeExternalUrl(data.btn4Url) &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidButtonSettings(data) {
+      return data.keys().hasAll([
+          'showLikeBtn', 'likeBtnLabel',
+          'showCommentBtn', 'commentBtnLabel',
+          'showBookmarkBtn', 'bookmarkBtnLabel',
+          'showReadShareBtn', 'readBtnLabel', 'shareBtnLabel',
+          'heroReadBtnLabel', 'heroDetailsBtnLabel',
+          'showRatings', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'showLikeBtn', 'likeBtnLabel',
+          'showCommentBtn', 'commentBtnLabel',
+          'showBookmarkBtn', 'bookmarkBtnLabel',
+          'showReadShareBtn', 'readBtnLabel', 'shareBtnLabel',
+          'heroReadBtnLabel', 'heroDetailsBtnLabel',
+          'showRatings', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.showLikeBtn is bool &&
+        data.likeBtnLabel is string && data.likeBtnLabel.size() >= 1 && data.likeBtnLabel.size() <= 30 &&
+        data.showCommentBtn is bool &&
+        data.commentBtnLabel is string && data.commentBtnLabel.size() >= 1 && data.commentBtnLabel.size() <= 30 &&
+        data.showBookmarkBtn is bool &&
+        data.bookmarkBtnLabel is string && data.bookmarkBtnLabel.size() >= 1 && data.bookmarkBtnLabel.size() <= 30 &&
+        data.showReadShareBtn is bool &&
+        data.readBtnLabel is string && data.readBtnLabel.size() >= 1 && data.readBtnLabel.size() <= 30 &&
+        data.shareBtnLabel is string && data.shareBtnLabel.size() >= 1 && data.shareBtnLabel.size() <= 30 &&
+        data.heroReadBtnLabel is string && data.heroReadBtnLabel.size() >= 1 && data.heroReadBtnLabel.size() <= 40 &&
+        data.heroDetailsBtnLabel is string && data.heroDetailsBtnLabel.size() >= 1 && data.heroDetailsBtnLabel.size() <= 40 &&
+        data.showRatings is bool &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Users (PII Isolated: email only readable by owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId) &&
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        isValidUser(incoming(), userId) &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'active' &&
+        (incoming().role == 'reader' || (isRootAdminEmail() && incoming().role == 'admin')) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isVerifiedUser() &&
+        isValidUser(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt']) &&
+            (existing().email != 'ayoubmanga027@gmail.com' || (incoming().role == 'admin' && incoming().status == 'active'))
+          ) ||
+          (
+            request.auth.uid == userId &&
+            existing().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']) &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status
+          )
+        );
+
+      allow delete: if false;
+
+      match /bookmarks/{mangaId} {
+        allow get: if isValidId(userId) && isValidId(mangaId) && isVerifiedUser() && request.auth.uid == userId;
+        allow list: if isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
+        allow create: if isValidId(userId) && isValidId(mangaId) &&
+          isNotBanned() &&
+          request.auth.uid == userId &&
+          isValidBookmark(incoming(), userId, mangaId) &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(mangaId) && isVerifiedUser() && request.auth.uid == userId;
+      }
+    }
+
+    // Manga Catalog
+    match /mangas/{mangaId} {
+      allow get: if isValidId(mangaId);
+      allow list: if true;
+
+      allow create: if isValidId(mangaId) &&
+        isAdmin() &&
+        isValidManga(incoming(), mangaId) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(mangaId) &&
+        isVerifiedUser() &&
+        isValidManga(incoming(), mangaId) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Tier 1: Admin full edit
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
+              'workType', 'releaseYear', 'ageRating', 'tags', 'status',
+              'featured', 'allowComments', 'allowRatings',
+              'watermarkEnabled', 'watermarkText', 'chaptersCount', 'updatedAt'
+            ]) &&
+            incoming().updatedAt == request.time
+          ) ||
+          // Tier 2A: Verified non-banned user atomic like +1
+          (
+            isNotBanned() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
+            incoming().likesCount == existing().likesCount + 1 &&
+            !exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
+          ) ||
+          // Tier 2B: Verified non-banned user atomic unlike -1
+          (
+            isNotBanned() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
+            incoming().likesCount == existing().likesCount - 1 &&
+            exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
+            !existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
+          ) ||
+          // Tier 2C: Verified non-banned user view increment +1
+          (
+            isNotBanned() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
+            incoming().viewsCount == existing().viewsCount + 1
+          ) ||
+          // Tier 2D: Verified non-banned user atomic first 5-star rating
+          (
+            isNotBanned() &&
+            existing().allowRatings == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount']) &&
+            incoming().ratingCount == existing().ratingCount + 1 &&
+            !exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+            incoming().ratingSum == existing().ratingSum + getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
+          ) ||
+          // Tier 2E: Verified non-banned user atomic 5-star rating update
+          (
+            isNotBanned() &&
+            existing().allowRatings == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum']) &&
+            exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+            incoming().ratingSum - existing().ratingSum == getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating - get(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
+          )
+        );
+
+      allow delete: if isValidId(mangaId) && isAdmin();
+
+      // Chapters subcollection
+      match /chapters/{chapterId} {
+        allow get: if isValidId(mangaId) && isValidId(chapterId);
+        allow list: if isValidId(mangaId);
+
+        allow create: if isValidId(mangaId) && isValidId(chapterId) &&
+          isAdmin() &&
+          isValidChapter(incoming(), mangaId, chapterId) &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(mangaId) && isValidId(chapterId) &&
+          isVerifiedUser() &&
+          isValidChapter(incoming(), mangaId, chapterId) &&
+          incoming().id == existing().id &&
+          incoming().mangaId == existing().mangaId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            (
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['number', 'title', 'pages', 'updatedAt']) &&
+              incoming().updatedAt == request.time
+            ) ||
+            (
+              isNotBanned() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
+              incoming().viewsCount == existing().viewsCount + 1
+            )
+          );
+
+        allow delete: if isValidId(mangaId) && isValidId(chapterId) && isAdmin();
+      }
+
+      // Likes subcollection (Facebook-style reaction)
+      match /likes/{userId} {
+        allow get: if isValidId(mangaId) && isValidId(userId);
+        allow list: if isValidId(mangaId) && isVerifiedUser() && (resource.data.userId == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(mangaId) && isValidId(userId) &&
+          isNotBanned() &&
+          request.auth.uid == userId &&
+          isValidLike(incoming(), mangaId, userId) &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          incoming().createdAt == request.time;
+
+        allow update: if isValidId(mangaId) && isValidId(userId) &&
+          isNotBanned() &&
+          request.auth.uid == userId &&
+          isValidLike(incoming(), mangaId, userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['reaction']) &&
+          incoming().userId == existing().userId &&
+          incoming().mangaId == existing().mangaId &&
+          incoming().createdAt == existing().createdAt;
+
+        allow delete: if isValidId(mangaId) && isValidId(userId) &&
+          isNotBanned() &&
+          request.auth.uid == userId;
+      }
+
+      // 5-Star Ratings subcollection
+      match /ratings/{userId} {
+        allow get: if isValidId(mangaId) && isValidId(userId);
+        allow list: if isValidId(mangaId) && isVerifiedUser() && (resource.data.userId == request.auth.uid || isAdmin());
+
+        allow create: if isValidId(mangaId) && isValidId(userId) &&
+          isNotBanned() &&
+          request.auth.uid == userId &&
+          isValidRating(incoming(), mangaId, userId) &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(mangaId) && isValidId(userId) &&
+          isNotBanned() &&
+          request.auth.uid == userId &&
+          isValidRating(incoming(), mangaId, userId) &&
+          get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'updatedAt']) &&
+          incoming().userId == existing().userId &&
+          incoming().mangaId == existing().mangaId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+
+        allow delete: if false;
+      }
+
+      // Comments subcollection
+      match /comments/{commentId} {
+        allow get: if isValidId(mangaId) && isValidId(commentId);
+        allow list: if isValidId(mangaId);
+
+        allow create: if isValidId(mangaId) && isValidId(commentId) &&
+          isNotBanned() &&
+          isValidComment(incoming(), mangaId, commentId) &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowComments == true &&
+          incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(mangaId) && isValidId(commentId) &&
+          isVerifiedUser() &&
+          (existing().userId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // Global Settings (/settings/ads and /settings/buttons)
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'ads' || settingId == 'buttons');
+      allow list: if false;
+
+      allow create: if isValidId(settingId) &&
+        isAdmin() &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (settingId == 'ads' && isValidAdSettings(incoming())) ||
+          (settingId == 'buttons' && isValidButtonSettings(incoming()))
+        );
+
+      allow update: if isValidId(settingId) &&
+        isAdmin() &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (settingId == 'ads' && isValidAdSettings(incoming())) ||
+          (settingId == 'buttons' && isValidButtonSettings(incoming()))
+        );
+
+      allow delete: if false;
+    }
+  }
+}

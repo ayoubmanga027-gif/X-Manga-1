@@ -1,0 +1,528 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Registered X-Manga user account with role and moderation status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "reader"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "banned"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "role", "status", "createdAt", "updatedAt"]
+    },
+    "Manga": {
+      "title": "Manga",
+      "description": "A manga series entry in the X-Manga catalog with advanced publishing metadata and 5-star rating aggregates.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "studio": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "synopsis": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2500
+        },
+        "coverUrl": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 180000
+        },
+        "genre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "workType": {
+          "type": "string",
+          "enum": ["manga", "manhwa", "manhua", "oneshot"]
+        },
+        "releaseYear": {
+          "type": "integer"
+        },
+        "ageRating": {
+          "type": "string",
+          "enum": ["all", "13+", "16+", "18+"]
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 6 short genre/theme tags."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ongoing", "completed", "hiatus"]
+        },
+        "featured": {
+          "type": "boolean"
+        },
+        "allowComments": {
+          "type": "boolean"
+        },
+        "allowRatings": {
+          "type": "boolean"
+        },
+        "watermarkEnabled": {
+          "type": "boolean"
+        },
+        "watermarkText": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "viewsCount": {
+          "type": "integer"
+        },
+        "likesCount": {
+          "type": "integer"
+        },
+        "commentsCount": {
+          "type": "integer"
+        },
+        "chaptersCount": {
+          "type": "integer"
+        },
+        "ratingSum": {
+          "type": "integer"
+        },
+        "ratingCount": {
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "author",
+        "studio",
+        "synopsis",
+        "coverUrl",
+        "genre",
+        "workType",
+        "releaseYear",
+        "ageRating",
+        "tags",
+        "status",
+        "featured",
+        "allowComments",
+        "allowRatings",
+        "watermarkEnabled",
+        "watermarkText",
+        "viewsCount",
+        "likesCount",
+        "commentsCount",
+        "chaptersCount",
+        "ratingSum",
+        "ratingCount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Chapter": {
+      "title": "Chapter",
+      "description": "A single chapter belonging to a manga series.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "number": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "pages": {
+          "type": "array",
+          "description": "Ordered page image URLs (1 to 120 pages)."
+        },
+        "viewsCount": {
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "mangaId", "number", "title", "pages", "viewsCount", "createdBy", "createdAt", "updatedAt"]
+    },
+    "MangaLike": {
+      "title": "MangaLike",
+      "description": "Facebook-style reaction from a verified user on a manga.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reaction": {
+          "type": "string",
+          "enum": ["like", "love", "fire"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "mangaId", "reaction", "createdAt"]
+    },
+    "MangaRating": {
+      "title": "MangaRating",
+      "description": "Verified 1-to-5 star rating from a user on a manga series.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rating": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "mangaId", "rating", "createdAt", "updatedAt"]
+    },
+    "MangaComment": {
+      "title": "MangaComment",
+      "description": "User comment on a manga series.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "authorPhoto": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "mangaId", "userId", "authorName", "text", "createdAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "User saved manga bookmark.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mangaTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "coverUrl": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 180000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "mangaId", "mangaTitle", "coverUrl", "createdAt"]
+    },
+    "AdSettings": {
+      "title": "AdSettings",
+      "description": "Admin-managed ad link and 4 bottom action buttons configuration.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "primaryAdUrl": { "type": "string", "maxLength": 1024 },
+        "btn1Label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "btn1Url": { "type": "string", "maxLength": 1024 },
+        "btn2Label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "btn2Url": { "type": "string", "maxLength": 1024 },
+        "btn3Label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "btn3Url": { "type": "string", "maxLength": 1024 },
+        "btn4Label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "btn4Url": { "type": "string", "maxLength": 1024 },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enabled",
+        "primaryAdUrl",
+        "btn1Label",
+        "btn1Url",
+        "btn2Label",
+        "btn2Url",
+        "btn3Label",
+        "btn3Url",
+        "btn4Label",
+        "btn4Url",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "ButtonSettings": {
+      "title": "ButtonSettings",
+      "description": "Admin-managed configuration for all interactive UI buttons across X-Manga.",
+      "type": "object",
+      "properties": {
+        "showLikeBtn": { "type": "boolean" },
+        "likeBtnLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "showCommentBtn": { "type": "boolean" },
+        "commentBtnLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "showBookmarkBtn": { "type": "boolean" },
+        "bookmarkBtnLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "showReadShareBtn": { "type": "boolean" },
+        "readBtnLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "shareBtnLabel": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "heroReadBtnLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "heroDetailsBtnLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "showRatings": { "type": "boolean" },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "showLikeBtn",
+        "likeBtnLabel",
+        "showCommentBtn",
+        "commentBtnLabel",
+        "showBookmarkBtn",
+        "bookmarkBtnLabel",
+        "showReadShareBtn",
+        "readBtnLabel",
+        "shareBtnLabel",
+        "heroReadBtnLabel",
+        "heroDetailsBtnLabel",
+        "showRatings",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "CommentReport": {
+      "title": "CommentReport",
+      "description": "Verified reader report on an inappropriate or spoiler comment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["comment"] },
+        "mangaId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mangaTitle": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "commentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "commentText": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "commentAuthorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "commentAuthorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "reason": { "type": "string", "enum": ["spam", "abuse", "spoiler", "inappropriate", "other"] },
+        "details": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["pending", "comment_removed", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "targetType",
+        "mangaId",
+        "mangaTitle",
+        "commentId",
+        "commentText",
+        "commentAuthorId",
+        "commentAuthorName",
+        "reporterId",
+        "reporterName",
+        "reason",
+        "details",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles containing PII (email) and RBAC role/status."
+    },
+    "/users/{userId}/bookmarks/{mangaId}": {
+      "schema": { "$ref": "#/entities/Bookmark" },
+      "description": "User-saved manga bookmarks."
+    },
+    "/mangas/{mangaId}": {
+      "schema": { "$ref": "#/entities/Manga" },
+      "description": "Manga catalog series."
+    },
+    "/mangas/{mangaId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/Chapter" },
+      "description": "Ordered chapters within a manga series."
+    },
+    "/mangas/{mangaId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/MangaLike" },
+      "description": "Per-user reactions on a manga series."
+    },
+    "/mangas/{mangaId}/ratings/{userId}": {
+      "schema": { "$ref": "#/entities/MangaRating" },
+      "description": "Per-user 5-star rating on a manga series."
+    },
+    "/mangas/{mangaId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/MangaComment" },
+      "description": "Reader comments on a manga series."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdSettings" },
+      "description": "Global application settings (/settings/ads and /settings/buttons)."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/CommentReport" },
+      "description": "Reader-submitted comment reports moderated exclusively by admins."
+    }
+  }
+}
