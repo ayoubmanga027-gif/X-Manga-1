@@ -47,6 +47,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { ChapterPagesScheduler, ScheduledPage } from './ChapterPagesScheduler';
 import {
   getReadableStorageError,
+  isLikelyImageFile,
   sanitizeStorageFileName,
   uploadCoverWithFallback,
   validateImageFile,
@@ -85,6 +86,7 @@ import {
   clampText,
   generateSafeId,
   isOptionalSafeExternalUrl,
+  isSafeChapterPageUrl,
   isSafeCoverUrl,
   isSafeMediaUrl,
   parseTagsInput,
@@ -1047,13 +1049,24 @@ export function AdminDashboard({
       );
       return;
     }
-    const invalidPage = rawLines.find((u) => !isSafeMediaUrl(u));
+    const invalidPage = rawLines.find((u) => !isSafeChapterPageUrl(u));
     if (invalidPage) {
       showNotice(
         'err',
         tr(
-          'أحد روابط الصفحات غير صالح؛ يجب أن يبدأ بـ https:// أو يكون رابطاً آمناً.',
-          'One of the page URLs is invalid; it must start with https:// or be a safe bundled URL.'
+          'أحد روابط الصفحات غير صالح أو يتجاوز الحجم المسموح؛ يجب أن يبدأ بـ https:// أو يُرفع من الجهاز.',
+          'One of the page URLs is invalid or exceeds allowed size.'
+        )
+      );
+      return;
+    }
+    const totalPagesPayloadSize = rawLines.reduce((sum, u) => sum + u.length, 0);
+    if (totalPagesPayloadSize > 860000) {
+      showNotice(
+        'err',
+        tr(
+          'حجم صفحات الفصل الكلي يتجاوز حد المستند الواحد في Firestore (~860 كيلوبايت). قلّل عدد الصفحات المرفوعة محلياً أو استخدم روابط مباشرة.',
+          'Total chapter payload exceeds Firestore document budget (~860 KB). Reduce local pages or use direct URLs.'
         )
       );
       return;
@@ -2059,7 +2072,7 @@ export function AdminDashboard({
                       }}
                       onPaste={(e) => {
                         const file = Array.from(e.clipboardData.files || []).find((f) =>
-                          f.type.startsWith('image/')
+                          isLikelyImageFile(f)
                         );
                         if (file) {
                           e.preventDefault();

@@ -60,7 +60,16 @@ service cloud.firestore {
       return isSafeMediaUrl(url) || (
         url is string &&
         url.size() >= 30 &&
-        url.size() <= 180000 &&
+        url.size() <= 260000 &&
+        url.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+      );
+    }
+
+    function isSafePageUrl(url) {
+      return isSafeMediaUrl(url) || (
+        url is string &&
+        url.size() >= 30 &&
+        url.size() <= 60000 &&
         url.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
       );
     }
@@ -112,7 +121,7 @@ service cloud.firestore {
     }
 
     function isValidPageAt(pages, idx) {
-      return pages.size() <= idx || isSafeMediaUrl(pages[idx]);
+      return pages.size() <= idx || isSafePageUrl(pages[idx]);
     }
 
     function hasValidPagesSliceA(pages) {
@@ -128,7 +137,7 @@ service cloud.firestore {
         pages.size() >= 1 &&
         pages.size() <= 120 &&
         hasValidPagesSliceA(pages) &&
-        isSafeMediaUrl(pages[pages.size() - 1]);
+        isSafePageUrl(pages[pages.size() - 1]);
     }
 
     function isValidManga(data, mangaId) {

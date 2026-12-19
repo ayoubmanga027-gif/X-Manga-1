@@ -15,9 +15,10 @@ import {
 import { BLUEPRINT_LIMITS, isSafeMediaUrl } from '../utils/security';
 import {
   getReadableStorageError,
+  isLikelyImageFile,
   naturalCompareFilenames,
   sanitizeStorageFileName,
-  uploadImageToStorage,
+  uploadChapterPageWithFallback,
   validateImageFile,
 } from '../utils/storageUpload';
 import { SafeImage } from './SafeImage';
@@ -76,7 +77,7 @@ export function ChapterPagesScheduler({
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     setUploadError(null);
-    const rawFiles = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    const rawFiles = Array.from(fileList).filter((f) => isLikelyImageFile(f));
     if (rawFiles.length === 0) {
       setUploadError(tr('يرجى اختيار صور صالحة (JPG / PNG / WebP).', 'Please select valid image files.'));
       return;
@@ -116,24 +117,41 @@ export function ChapterPagesScheduler({
     setUploadDone(0);
     setUploadTotal(sortedFiles.length);
 
+    const MAX_CHAPTER_INLINE_BUDGET = 800000;
+    let currentInlineChars = pages.reduce(
+      (acc, p) => acc + (p.url.startsWith('data:') ? p.url.length : 0),
+      0
+    );
+
     const uploadedItems: ScheduledPage[] = [];
     let firstError: unknown = null;
+    let usedFallbackAny = false;
 
     try {
-      // Upload in small parallel batches (4 at a time) for speed with 40+ pages
+      // Upload/process in small parallel batches (4 at a time) for speed with 40+ pages
       const batchSize = 4;
       for (let i = 0; i < sortedFiles.length; i += batchSize) {
         const slice = sortedFiles.slice(i, i + batchSize);
+        const remainingFiles = sortedFiles.length - i;
+        const remainingBudget = Math.max(0, MAX_CHAPTER_INLINE_BUDGET - currentInlineChars);
+        const perPageBudget = Math.min(
+          48000,
+          Math.floor(remainingBudget / Math.max(1, remainingFiles))
+        );
+
         const batchResults = await Promise.allSettled(
           slice.map(async (file, offset) => {
             const idx = i + offset + 1;
             const safeName = sanitizeStorageFileName(file.name);
             const path = `chapters/${mangaId}/${chapterKey}/${String(pages.length + idx).padStart(3, '0')}_${Date.now()}_${safeName}`;
-            const url = await uploadImageToStorage(file, path);
+            const result = await uploadChapterPageWithFallback(file, path, perPageBudget);
             return {
-              uid: makePageUid(),
-              url,
-              name: file.name,
+              page: {
+                uid: makePageUid(),
+                url: result.url,
+                name: file.name,
+              },
+              usedFallback: result.usedLocalFallback,
             };
           })
         );
@@ -141,15 +159,16 @@ export function ChapterPagesScheduler({
         let abortEarly = false;
         for (const res of batchResults) {
           if (res.status === 'fulfilled') {
-            uploadedItems.push(res.value);
+            uploadedItems.push(res.value.page);
+            if (res.value.usedFallback) {
+              usedFallbackAny = true;
+              currentInlineChars += res.value.page.url.length;
+            }
             setUploadDone((c) => c + 1);
           } else {
             if (!firstError) firstError = res.reason;
-            const code =
-              typeof res.reason === 'object' && res.reason !== null && 'code' in res.reason
-                ? String((res.reason as { code?: unknown }).code)
-                : '';
-            if (code === 'storage/unauthorized' || code === 'storage/bucket-not-found') {
+            const msg = res.reason instanceof Error ? res.reason.message : '';
+            if (msg.includes('chapter_budget_exceeded')) {
               abortEarly = true;
             }
           }
@@ -161,16 +180,23 @@ export function ChapterPagesScheduler({
         onChange([...pages, ...uploadedItems]);
         onNotify(
           'ok',
-          tr(
-            `تم رفع وجدولة ${uploadedItems.length} صورة بنجاح.`,
-            `Uploaded and scheduled ${uploadedItems.length} page(s).`
-          )
+          usedFallbackAny
+            ? tr(
+                `تم ضغط وجدولة ${uploadedItems.length} صفحة من جهازك بنجاح.`,
+                `Optimized and scheduled ${uploadedItems.length} page(s) from your device.`
+              )
+            : tr(
+                `تم رفع وجدولة ${uploadedItems.length} صورة بنجاح.`,
+                `Uploaded and scheduled ${uploadedItems.length} page(s).`
+              )
         );
       }
       if (firstError) {
         const msg = getReadableStorageError(firstError, isArabic);
         setUploadError(msg);
-        setShowBulkUrls(true);
+        if (msg.includes('Storage') || msg.includes('روابط') || msg.includes('URLs')) {
+          setShowBulkUrls(true);
+        }
       }
     } finally {
       setUploading(false);
@@ -308,7 +334,7 @@ export function ChapterPagesScheduler({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.avif,.heic"
           multiple
           onChange={handleFileInput}
           className="hidden"

@@ -12,7 +12,8 @@ export const BLUEPRINT_LIMITS = {
   tagMax: 30,
   tagsCountMax: 6,
   urlMax: 1024,
-  coverDataUrlMax: 180000,
+  coverDataUrlMax: 260000,
+  pageDataUrlMax: 60000,
   commentMax: 800,
   reportDetailsMax: 400,
   adLabelMax: 40,
@@ -57,6 +58,16 @@ export function isSafeCoverUrl(url: string): boolean {
   return (
     trimmed.length >= 30 &&
     trimmed.length <= BLUEPRINT_LIMITS.coverDataUrlMax &&
+    SAFE_COVER_DATA_URL_REGEX.test(trimmed)
+  );
+}
+
+export function isSafeChapterPageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (isSafeMediaUrl(trimmed)) return true;
+  return (
+    trimmed.length >= 30 &&
+    trimmed.length <= BLUEPRINT_LIMITS.pageDataUrlMax &&
     SAFE_COVER_DATA_URL_REGEX.test(trimmed)
   );
 }

@@ -77,7 +77,7 @@
         "coverUrl": {
           "type": "string",
           "minLength": 5,
-          "maxLength": 180000
+          "maxLength": 260000
         },
         "genre": {
           "type": "string",
@@ -358,7 +358,7 @@
         "coverUrl": {
           "type": "string",
           "minLength": 5,
-          "maxLength": 180000
+          "maxLength": 260000
         },
         "createdAt": {
           "type": "string",

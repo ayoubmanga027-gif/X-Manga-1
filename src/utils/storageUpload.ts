@@ -1,7 +1,7 @@
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { storage } from '../firebase';
 
-const MAX_IMAGE_BYTES = 12 * 1024 * 1024; // 12 MB per page/cover
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024; // 25 MB per page/cover
 const STORAGE_TIMEOUT_MS = 4500;
 const IMAGE_EXTENSION_REGEX = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i;
 
@@ -18,6 +18,13 @@ export function sanitizeStorageFileName(rawName: string): string {
     .replace(/^_+|_+$/g, '')
     .slice(0, 64);
   return cleaned || `img_${Date.now()}.jpg`;
+}
+
+export function isLikelyImageFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  const hasImageExt = IMAGE_EXTENSION_REGEX.test(file.name || '');
+  return hasImageExt && (mime === '' || mime === 'application/octet-stream');
 }
 
 export function getReadableStorageError(error: unknown, isArabic: boolean): string {
@@ -42,6 +49,11 @@ export function getReadableStorageError(error: unknown, isArabic: boolean): stri
       ? 'تم تجاوز المساحة المجانية لـ Firebase Storage.'
       : 'Firebase Storage free-tier quota exceeded.';
   }
+  if (msg.includes('chapter_budget_exceeded')) {
+    return isArabic
+      ? 'تم بلوغ الحد الأقصى لحجم الفصل الواحد في قاعدة البيانات (~800 كيلوبايت بدون Storage). يمكنك رفع فصول أصغر أو استخدام روابط صور مباشرة للـ 120 صفحة.'
+      : 'Reached the single-chapter database size limit (~800 KB without Storage). Split into smaller chapters or use direct image URLs.';
+  }
   if (msg.includes('decode') || msg.includes('image_decode_failed')) {
     return isArabic
       ? 'تعذر قراءة صيغة هذه الصورة في المتصفح. جرب صورة بصيغة JPG أو PNG أو WEBP.'
@@ -49,8 +61,8 @@ export function getReadableStorageError(error: unknown, isArabic: boolean): stri
   }
   if (msg.includes('size') || msg.includes('large')) {
     return isArabic
-      ? 'حجم إحدى الصور أكبر من الحد المسموح (12 ميجابايت).'
-      : 'Image file exceeds the 12 MB limit.';
+      ? 'حجم إحدى الصور أكبر من الحد المسموح (25 ميجابايت).'
+      : 'Image file exceeds the 25 MB limit.';
   }
   return isArabic
     ? 'تعذر معالجة الصورة المختارة. تأكد أنها صورة صالحة بصيغة JPG أو PNG أو WEBP.'
@@ -58,20 +70,15 @@ export function getReadableStorageError(error: unknown, isArabic: boolean): stri
 }
 
 export function validateImageFile(file: File, isArabic: boolean): string | null {
-  const mime = (file.type || '').toLowerCase();
-  const hasImageMime = mime.startsWith('image/');
-  const hasImageExt = IMAGE_EXTENSION_REGEX.test(file.name || '');
-
-  // Android/WebView pickers sometimes return an empty MIME type or application/octet-stream
-  if (!hasImageMime && !(hasImageExt && (mime === '' || mime === 'application/octet-stream'))) {
+  if (!isLikelyImageFile(file)) {
     return isArabic
       ? `الملف "${file.name}" ليس صورة صالحة.`
       : `"${file.name}" is not a valid image file.`;
   }
   if (file.size > MAX_IMAGE_BYTES) {
     return isArabic
-      ? `الصورة "${file.name}" تتجاوز 12 ميجابايت.`
-      : `"${file.name}" exceeds the 12 MB limit.`;
+      ? `الصورة "${file.name}" تتجاوز 25 ميجابايت.`
+      : `"${file.name}" exceeds the 25 MB limit.`;
   }
   return null;
 }
@@ -86,7 +93,6 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
     };
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      // Fallback via FileReader Data URL for WebViews where blob URLs fail
       const reader = new FileReader();
       reader.onload = () => {
         if (typeof reader.result !== 'string') {
@@ -105,21 +111,16 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
   });
 }
 
-export async function compressCoverImageToDataUrl(
+async function compressWithPresets(
   file: File,
-  maxDataUrlLen = 150000
+  presets: { maxW: number; maxH: number }[],
+  qualitySteps: number[],
+  maxTargetChars: number,
+  hardMaxChars: number
 ): Promise<string> {
   const img = await loadImageElement(file);
   const srcWidth = img.naturalWidth || img.width || 480;
   const srcHeight = img.naturalHeight || img.height || 640;
-
-  const dimensionPresets = [
-    { maxW: 520, maxH: 740 },
-    { maxW: 420, maxH: 600 },
-    { maxW: 340, maxH: 480 },
-    { maxW: 260, maxH: 380 },
-  ];
-  const qualitySteps = [0.85, 0.74, 0.62, 0.5, 0.4];
 
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
@@ -128,7 +129,7 @@ export async function compressCoverImageToDataUrl(
   }
 
   let bestResult = '';
-  for (const preset of dimensionPresets) {
+  for (const preset of presets) {
     const scale = Math.min(1, preset.maxW / srcWidth, preset.maxH / srcHeight);
     const targetW = Math.max(1, Math.round(srcWidth * scale));
     const targetH = Math.max(1, Math.round(srcHeight * scale));
@@ -142,16 +143,53 @@ export async function compressCoverImageToDataUrl(
     for (const q of qualitySteps) {
       const candidate = canvas.toDataURL('image/jpeg', q);
       bestResult = candidate;
-      if (candidate.length <= maxDataUrlLen) {
+      if (candidate.length <= maxTargetChars) {
         return candidate;
       }
     }
   }
 
-  if (bestResult && bestResult.length <= 180000) {
+  if (bestResult && bestResult.length <= hardMaxChars) {
     return bestResult;
   }
   throw new Error('image_too_large_after_compression');
+}
+
+export async function compressCoverImageToDataUrl(
+  file: File,
+  maxDataUrlLen = 220000
+): Promise<string> {
+  return compressWithPresets(
+    file,
+    [
+      { maxW: 640, maxH: 920 },
+      { maxW: 520, maxH: 740 },
+      { maxW: 420, maxH: 600 },
+      { maxW: 340, maxH: 480 },
+      { maxW: 260, maxH: 380 },
+    ],
+    [0.86, 0.76, 0.65, 0.54, 0.42],
+    maxDataUrlLen,
+    260000
+  );
+}
+
+export async function compressChapterPageToDataUrl(
+  file: File,
+  maxDataUrlLen = 24000
+): Promise<string> {
+  return compressWithPresets(
+    file,
+    [
+      { maxW: 720, maxH: 1080 },
+      { maxW: 560, maxH: 840 },
+      { maxW: 440, maxH: 660 },
+      { maxW: 340, maxH: 520 },
+    ],
+    [0.72, 0.6, 0.5, 0.4, 0.32],
+    maxDataUrlLen,
+    Math.min(60000, Math.max(maxDataUrlLen, 36000))
+  );
 }
 
 export async function uploadImageToStorage(
@@ -223,8 +261,6 @@ export async function uploadCoverWithFallback(
       const url = await uploadImageToStorage(file, storagePath, onProgress, STORAGE_TIMEOUT_MS);
       return { url, usedLocalFallback: false };
     } catch {
-      // Storage is often unprovisioned or restricted in starter Firebase projects;
-      // remember for this session and seamlessly optimize into a compact cover Data URL.
       storageUnavailableThisSession = true;
     }
   }
@@ -232,5 +268,26 @@ export async function uploadCoverWithFallback(
   onProgress?.(55);
   const dataUrl = await compressCoverImageToDataUrl(file);
   onProgress?.(100);
+  return { url: dataUrl, usedLocalFallback: true };
+}
+
+export async function uploadChapterPageWithFallback(
+  file: File,
+  storagePath: string,
+  maxFallbackChars = 24000
+): Promise<{ url: string; usedLocalFallback: boolean }> {
+  if (!storageUnavailableThisSession) {
+    try {
+      const url = await uploadImageToStorage(file, storagePath, undefined, STORAGE_TIMEOUT_MS);
+      return { url, usedLocalFallback: false };
+    } catch {
+      storageUnavailableThisSession = true;
+    }
+  }
+
+  if (maxFallbackChars < 9000) {
+    throw new Error('chapter_budget_exceeded');
+  }
+  const dataUrl = await compressChapterPageToDataUrl(file, maxFallbackChars);
   return { url: dataUrl, usedLocalFallback: true };
 }
