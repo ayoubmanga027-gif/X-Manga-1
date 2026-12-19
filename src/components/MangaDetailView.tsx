@@ -5,6 +5,7 @@ import {
   doc,
   getCountFromServer,
   getDocs,
+  getDocsFromCache,
   limit,
   orderBy,
   query,
@@ -12,7 +13,12 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Flag, Lock, Trash2 } from 'lucide-react';
-import { db, OperationType, reportFirestoreError } from '../firebase';
+import {
+  db,
+  isOfflineOrNetworkError,
+  OperationType,
+  reportFirestoreError,
+} from '../firebase';
 import { localizeChapter, localizeManga, translateTag } from '../i18n/catalogTranslations';
 import { useI18n } from '../i18n/I18nContext';
 import { INITIAL_CHAPTERS } from '../data/seedCatalog';
@@ -135,12 +141,12 @@ export function MangaDetailView({
       const chaptersPath = `mangas/${manga.id}/chapters`;
       const commentsPath = `mangas/${manga.id}/comments`;
 
+      const chQuery = query(
+        collection(db, chaptersPath),
+        orderBy('number', 'asc'),
+        limit(100)
+      );
       try {
-        const chQuery = query(
-          collection(db, chaptersPath),
-          orderBy('number', 'asc'),
-          limit(100)
-        );
         const chSnap = await getDocs(chQuery);
         if (active) {
           setChapters(
@@ -150,18 +156,33 @@ export function MangaDetailView({
           );
         }
       } catch (err) {
-        const readable = reportFirestoreError(err, OperationType.LIST, chaptersPath, lang);
-        if (active) setChaptersError(readable);
+        if (isOfflineOrNetworkError(err)) {
+          try {
+            const cachedCh = await getDocsFromCache(chQuery);
+            if (active) {
+              setChapters(
+                cachedCh.docs.map((d) =>
+                  normalizeChapter(d.id, manga.id, d.data() as Record<string, unknown>)
+                )
+              );
+            }
+          } catch {
+            if (active) setChaptersError(reportFirestoreError(err, OperationType.LIST, chaptersPath, lang));
+          }
+        } else {
+          const readable = reportFirestoreError(err, OperationType.LIST, chaptersPath, lang);
+          if (active) setChaptersError(readable);
+        }
       } finally {
         if (active) setChaptersLoading(false);
       }
 
+      const cmQuery = query(
+        collection(db, commentsPath),
+        orderBy('createdAt', 'desc'),
+        limit(40)
+      );
       try {
-        const cmQuery = query(
-          collection(db, commentsPath),
-          orderBy('createdAt', 'desc'),
-          limit(40)
-        );
         const [cmSnap, countSnap] = await Promise.all([
           getDocs(cmQuery),
           getCountFromServer(collection(db, commentsPath)),
@@ -175,8 +196,24 @@ export function MangaDetailView({
           setCommentsCount(countSnap.data().count);
         }
       } catch (err) {
-        const readable = reportFirestoreError(err, OperationType.LIST, commentsPath, lang);
-        if (active) setCommentError(readable);
+        if (isOfflineOrNetworkError(err)) {
+          try {
+            const cachedCm = await getDocsFromCache(cmQuery);
+            if (active) {
+              setComments(
+                cachedCm.docs.map((d) =>
+                  normalizeComment(d.id, manga.id, d.data() as Record<string, unknown>)
+                )
+              );
+              setCommentsCount(cachedCm.docs.length);
+            }
+          } catch {
+            // Keep silent while offline
+          }
+        } else {
+          const readable = reportFirestoreError(err, OperationType.LIST, commentsPath, lang);
+          if (active) setCommentError(readable);
+        }
       } finally {
         if (active) setCommentsLoading(false);
       }

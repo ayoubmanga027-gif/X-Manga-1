@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  getDocsFromCache,
   limit,
   orderBy,
   query,
@@ -11,7 +12,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, isOfflineOrNetworkError } from '../firebase';
 
 // Keep each Firestore chunk document compact (~320 KB max) so individual setDoc
 // calls stay fast and reliable even over long-polling mobile/iframe networks.
@@ -224,7 +225,17 @@ export async function resolveChapterPages(
   }
 
   const chunksRef = collection(db, 'mangas', mangaId, 'chapters', chapterId, 'chunks');
-  const snap = await getDocs(query(chunksRef, orderBy('index', 'asc'), limit(150)));
+  const chunksQuery = query(chunksRef, orderBy('index', 'asc'), limit(150));
+  let snap;
+  try {
+    snap = await getDocs(chunksQuery);
+  } catch (err) {
+    if (isOfflineOrNetworkError(err)) {
+      snap = await getDocsFromCache(chunksQuery);
+    } else {
+      throw err;
+    }
+  }
   const chunkMap = new Map<string, string[]>();
 
   snap.docs.forEach((d) => {
