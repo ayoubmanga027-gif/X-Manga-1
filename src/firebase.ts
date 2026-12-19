@@ -18,7 +18,7 @@ function createFirestoreInstance() {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -60,6 +60,24 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+}
+
+export function isOfflineOrNetworkError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  const lower = msg.toLowerCase();
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    lower.includes('the client is offline') ||
+    lower.includes('could not reach cloud firestore backend') ||
+    lower.includes('network-request-failed') ||
+    lower.includes('unavailable') ||
+    lower.includes('deadline-exceeded')
+  );
 }
 
 export function getReadableFirestoreError(error: unknown, lang: 'ar' | 'en' = 'ar'): string {

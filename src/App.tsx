@@ -12,7 +12,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromCache,
   getDocs,
+  getDocsFromCache,
   increment,
   limit,
   onSnapshot,
@@ -61,7 +63,14 @@ import {
   INITIAL_CHAPTERS,
   INITIAL_MANGAS,
 } from './data/seedCatalog';
-import { auth, db, googleProvider, OperationType, reportFirestoreError } from './firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  isOfflineOrNetworkError,
+  OperationType,
+  reportFirestoreError,
+} from './firebase';
 import { localizeManga } from './i18n/catalogTranslations';
 import { useI18n } from './i18n/I18nContext';
 import {
@@ -289,6 +298,30 @@ export default function App() {
         );
       }
     } catch (err) {
+      if (isOfflineOrNetworkError(err)) {
+        try {
+          const cachedSnap = await getDocsFromCache(
+            query(collection(db, 'mangas'), orderBy('createdAt', 'desc'), limit(40))
+          );
+          if (!cachedSnap.empty) {
+            setIsSeedPreview(false);
+            setMangas(
+              cachedSnap.docs.map((d) => normalizeManga(d.id, d.data() as Record<string, unknown>))
+            );
+            return;
+          }
+        } catch {
+          // Cache empty while offline; fall back to starter catalog preview below.
+        }
+        setMangas((prev) => {
+          if (prev.length === 0) {
+            setIsSeedPreview(true);
+            return INITIAL_MANGAS.map((m) => ({ ...m }));
+          }
+          return prev;
+        });
+        return;
+      }
       const readable = reportFirestoreError(err, OperationType.LIST, 'mangas', langRef.current);
       setMangas((prev) => {
         if (prev.length === 0) {
@@ -306,11 +339,10 @@ export default function App() {
   useEffect(() => {
     void fetchMangas();
     async function loadSettings() {
+      const adsRef = doc(db, 'settings', 'ads');
+      const btnsRef = doc(db, 'settings', 'buttons');
       try {
-        const [adsSnap, btnsSnap] = await Promise.all([
-          getDoc(doc(db, 'settings', 'ads')),
-          getDoc(doc(db, 'settings', 'buttons')),
-        ]);
+        const [adsSnap, btnsSnap] = await Promise.all([getDoc(adsRef), getDoc(btnsRef)]);
         if (adsSnap.exists()) {
           setAdSettings(normalizeAdSettings(adsSnap.data() as Record<string, unknown>));
         }
@@ -318,6 +350,27 @@ export default function App() {
           setButtonSettings(normalizeButtonSettings(btnsSnap.data() as Record<string, unknown>));
         }
       } catch (err) {
+        if (isOfflineOrNetworkError(err)) {
+          try {
+            const [cachedAds, cachedBtns] = await Promise.allSettled([
+              getDocFromCache(adsRef),
+              getDocFromCache(btnsRef),
+            ]);
+            if (cachedAds.status === 'fulfilled' && cachedAds.value.exists()) {
+              setAdSettings(
+                normalizeAdSettings(cachedAds.value.data() as Record<string, unknown>)
+              );
+            }
+            if (cachedBtns.status === 'fulfilled' && cachedBtns.value.exists()) {
+              setButtonSettings(
+                normalizeButtonSettings(cachedBtns.value.data() as Record<string, unknown>)
+              );
+            }
+          } catch {
+            // Keep default settings silently while offline
+          }
+          return;
+        }
         reportFirestoreError(err, OperationType.GET, 'settings', langRef.current);
       }
     }
@@ -339,10 +392,9 @@ export default function App() {
     const uid = firebaseUser.uid;
 
     async function loadUserBookmarks() {
+      const bmQuery = query(collection(db, 'users', uid, 'bookmarks'), limit(50));
       try {
-        const bmSnap = await getDocs(
-          query(collection(db, 'users', uid, 'bookmarks'), limit(50))
-        );
+        const bmSnap = await getDocs(bmQuery);
         const bmMap: Record<string, boolean> = {};
         bmSnap.docs.forEach((d) => {
           const item = d.data() as BookmarkItem;
@@ -352,7 +404,23 @@ export default function App() {
         });
         setBookmarkedIds(bmMap);
       } catch (err) {
-        reportFirestoreError(err, OperationType.LIST, `users/${uid}/bookmarks`);
+        if (isOfflineOrNetworkError(err)) {
+          try {
+            const cachedBm = await getDocsFromCache(bmQuery);
+            const bmMap: Record<string, boolean> = {};
+            cachedBm.docs.forEach((d) => {
+              const item = d.data() as BookmarkItem;
+              if (item?.mangaId) {
+                bmMap[item.mangaId] = true;
+              }
+            });
+            setBookmarkedIds(bmMap);
+          } catch {
+            // Keep current bookmarks while offline
+          }
+          return;
+        }
+        reportFirestoreError(err, OperationType.LIST, `users/${uid}/bookmarks`, langRef.current);
       }
     }
     void loadUserBookmarks();
@@ -380,7 +448,9 @@ export default function App() {
         );
       },
       (err) => {
-        reportFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`, langRef.current);
+        if (!isOfflineOrNetworkError(err)) {
+          reportFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`, langRef.current);
+        }
       }
     );
     return unsubscribe;
