@@ -52,7 +52,8 @@ service cloud.firestore {
         url.size() <= 1024 &&
         (
           url.matches('^https?://[^\\s"\'<>`]+$') ||
-          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$')
+          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$') ||
+          url.matches('^/src/assets/images/[a-zA-Z0-9_\\-]+_[0-9]+\\.(jpg|jpeg|png|webp)$')
         );
     }
 
