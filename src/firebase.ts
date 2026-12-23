@@ -12,31 +12,69 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
+// Downgrade only Firestore's benign transient offline-fallback notice from console.error
+// to console.warn so weak connections gracefully operate offline without triggering false crash logs.
+if (typeof window !== 'undefined' && typeof console !== 'undefined') {
+  const g = globalThis as typeof globalThis & { __xmangaFirestoreLogPatched?: boolean };
+  if (!g.__xmangaFirestoreLogPatched) {
+    g.__xmangaFirestoreLogPatched = true;
+    const origConsoleError = console.error.bind(console);
+    console.error = (...args: unknown[]) => {
+      const first = typeof args[0] === 'string' ? args[0] : '';
+      if (
+        first.includes('@firebase/firestore') &&
+        (first.includes('Could not reach Cloud Firestore backend') ||
+          first.includes("didn't respond within 10 seconds") ||
+          first.includes('operate in offline mode'))
+      ) {
+        console.warn(...args);
+        return;
+      }
+      origConsoleError(...args);
+    };
+  }
+}
+
 const app = initializeApp(firebaseConfig);
 
 function createFirestoreInstance() {
+  const transportSettings =
+    typeof window !== 'undefined'
+      ? { experimentalAutoDetectLongPolling: true }
+      : {};
+
   try {
     return initializeFirestore(
       app,
       {
-        ...(typeof window !== 'undefined'
-          ? {
-              experimentalForceLongPolling: true,
-              experimentalLongPollingOptions: { timeoutSeconds: 20 },
-              useFetchStreams: false,
-            }
-          : {}),
+        ...transportSettings,
         ignoreUndefinedProperties: true,
-        localCache: memoryLocalCache(),
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
       },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    try {
+      return initializeFirestore(
+        app,
+        {
+          ...transportSettings,
+          ignoreUndefinedProperties: true,
+          localCache: memoryLocalCache(),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
   }
 }
 
@@ -193,7 +231,7 @@ export function handleFirestoreError(
   throw new Error(getReadableFirestoreError(error));
 }
 
-export async function testConnection(isRetry = false): Promise<boolean> {
+export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
@@ -201,20 +239,9 @@ export async function testConnection(isRetry = false): Promise<boolean> {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    const isOfflineErr =
-      isOfflineOrNetworkError(error) ||
-      (error instanceof Error && error.message.toLowerCase().includes('the client is offline'));
-
-    if (isOfflineErr && !isRetry && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      await new Promise((resolve) => globalThis.setTimeout(resolve, 2500));
-      return testConnection(true);
-    }
-
     if (
-      isOfflineErr &&
-      (typeof navigator === 'undefined' || navigator.onLine !== false) &&
-      error instanceof Error &&
-      error.message.toLowerCase().includes('the client is offline')
+      isOfflineOrNetworkError(error) ||
+      (error instanceof Error && error.message.toLowerCase().includes('the client is offline'))
     ) {
       console.warn(
         'Firestore could not establish a live server connection yet; continuing with offline cache.'
