@@ -191,6 +191,12 @@ export const DEFAULT_AD_SETTINGS: Omit<AdSettings, 'updatedAt'> = {
   btn3Url: '',
   btn4Label: 'تواصل معنا',
   btn4Url: '',
+  detailBannerEnabled: true,
+  detailBannerScriptUrl: 'https://bauval.org/21/b89a13a3cbb11909615ab75c8db57dd5',
+  detailBannerKey: '',
+  detailBannerContainerId: 'container-b89a13a3cbb11909615ab75c8db57dd5',
+  detailBannerWidth: 0,
+  detailBannerHeight: 110,
   updatedBy: 'system',
 };
 

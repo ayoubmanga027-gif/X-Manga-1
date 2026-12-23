@@ -402,7 +402,7 @@
     },
     "AdSettings": {
       "title": "AdSettings",
-      "description": "Admin-managed ad link and 4 bottom action buttons configuration.",
+      "description": "Admin-managed ad link, 4 bottom action buttons, and manga detail Adsterra banner configuration.",
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
@@ -415,6 +415,12 @@
         "btn3Url": { "type": "string", "maxLength": 1024 },
         "btn4Label": { "type": "string", "minLength": 1, "maxLength": 40 },
         "btn4Url": { "type": "string", "maxLength": 1024 },
+        "detailBannerEnabled": { "type": "boolean" },
+        "detailBannerScriptUrl": { "type": "string", "maxLength": 1024 },
+        "detailBannerKey": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "detailBannerContainerId": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "detailBannerWidth": { "type": "integer" },
+        "detailBannerHeight": { "type": "integer" },
         "updatedBy": {
           "type": "string",
           "minLength": 1,

@@ -12,6 +12,7 @@ export type AppLanguage = 'ar' | 'en';
 export type LanguagePreference = 'auto' | 'ar' | 'en';
 export type ReaderTone = 'standard' | 'comfort' | 'contrast';
 export type DefaultReadMode = 'vertical' | 'single';
+export type LayerScale = 'small' | 'normal' | 'large';
 
 export interface AppPreferences {
   languagePref: LanguagePreference;
@@ -19,6 +20,9 @@ export interface AppPreferences {
   readerTone: ReaderTone;
   showPageNumbers: boolean;
   compactCards: boolean;
+  uiZoom: number;
+  readerZoom: number;
+  layerScale: LayerScale;
 }
 
 export interface IpGeoInfo {
@@ -177,12 +181,27 @@ export interface TranslationDict {
     singleModeBtn: string;
     toneLabel: string;
     toneStandard: string;
-    toneComfort: "مريح للعين" | string;
+    toneComfort: string;
     toneContrast: string;
     pageNumbersLabel: string;
     cardDensityLabel: string;
     detailedCardsBtn: string;
     compactCardsBtn: string;
+    zoomSectionLabel: string;
+    uiZoomLabel: string;
+    uiZoomDesc: string;
+    readerZoomLabel: string;
+    readerZoomDesc: string;
+    layerScaleLabel: string;
+    layerScaleDesc: string;
+    layerSmall: string;
+    layerNormal: string;
+    layerLarge: string;
+    expandDrawer: string;
+    collapseDrawer: string;
+    zoomInLabel: string;
+    zoomOutLabel: string;
+    zoomResetBtn: string;
     enabled: string;
     disabled: string;
     systemSection: string;
@@ -207,12 +226,35 @@ const ARABIC_COUNTRIES = new Set([
 const PREFS_STORAGE_KEY = 'xmanga_prefs_v1';
 const IP_CACHE_KEY = 'xmanga_ip_geo_v1';
 
+export const UI_ZOOM_MIN = 75;
+export const UI_ZOOM_MAX = 135;
+export const UI_ZOOM_STEP = 5;
+export const READER_ZOOM_MIN = 60;
+export const READER_ZOOM_MAX = 200;
+export const READER_ZOOM_STEP = 10;
+
+export function clampUiZoom(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 100;
+  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, Math.round(value / UI_ZOOM_STEP) * UI_ZOOM_STEP));
+}
+
+export function clampReaderZoom(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 100;
+  return Math.min(
+    READER_ZOOM_MAX,
+    Math.max(READER_ZOOM_MIN, Math.round(value / READER_ZOOM_STEP) * READER_ZOOM_STEP)
+  );
+}
+
 const DEFAULT_PREFERENCES: AppPreferences = {
   languagePref: 'auto',
   defaultReadMode: 'vertical',
   readerTone: 'standard',
   showPageNumbers: true,
   compactCards: false,
+  uiZoom: 100,
+  readerZoom: 100,
+  layerScale: 'normal',
 };
 
 const FALLBACK_AR: TranslationDict = {
@@ -354,6 +396,21 @@ const FALLBACK_AR: TranslationDict = {
     cardDensityLabel: 'كثافة عرض البطاقات',
     detailedCardsBtn: 'مفصّل',
     compactCardsBtn: 'مضغوط',
+    zoomSectionLabel: 'تكبير وتصغير طبقات التطبيق',
+    uiZoomLabel: 'حجم الواجهة والنصوص',
+    uiZoomDesc: 'تكبير أو تصغير جميع الطبقات والقوائم والنصوص والأزرار',
+    readerZoomLabel: 'حجم صفحات المانغا',
+    readerZoomDesc: 'التحكم في عرض صفحات الفصول أثناء القراءة',
+    layerScaleLabel: 'حجم طبقات البطاقات والشبكة',
+    layerScaleDesc: 'تصغير لعرض أعمال أكثر أو تكبير لبطاقات أوضح',
+    layerSmall: 'مصغّرة',
+    layerNormal: 'قياسية',
+    layerLarge: 'مكبّرة',
+    expandDrawer: 'توسيع اللوحة',
+    collapseDrawer: 'تصغير اللوحة',
+    zoomInLabel: 'تكبير',
+    zoomOutLabel: 'تصغير',
+    zoomResetBtn: 'إرجاع 100%',
     enabled: 'مفعّل',
     disabled: 'معطّل',
     systemSection: 'أدوات الحساب والنظام',
@@ -509,6 +566,21 @@ const FALLBACK_EN: TranslationDict = {
     cardDensityLabel: 'Catalog Card Density',
     detailedCardsBtn: 'Detailed',
     compactCardsBtn: 'Compact',
+    zoomSectionLabel: 'App Layers Zoom In & Out',
+    uiZoomLabel: 'Interface & Text Size',
+    uiZoomDesc: 'Scale all app layers, menus, buttons, and text',
+    readerZoomLabel: 'Manga Page Zoom',
+    readerZoomDesc: 'Control chapter page size while reading',
+    layerScaleLabel: 'Card & Grid Layer Size',
+    layerScaleDesc: 'Shrink to see more series or enlarge cards',
+    layerSmall: 'Smaller',
+    layerNormal: 'Normal',
+    layerLarge: 'Larger',
+    expandDrawer: 'Expand panel',
+    collapseDrawer: 'Shrink panel',
+    zoomInLabel: 'Zoom in',
+    zoomOutLabel: 'Zoom out',
+    zoomResetBtn: 'Reset 100%',
     enabled: 'Enabled',
     disabled: 'Disabled',
     systemSection: 'Account & System Tools',
@@ -543,6 +615,12 @@ function readStoredPrefs(): AppPreferences {
       showPageNumbers:
         typeof parsed.showPageNumbers === 'boolean' ? parsed.showPageNumbers : true,
       compactCards: Boolean(parsed.compactCards),
+      uiZoom: clampUiZoom(parsed.uiZoom),
+      readerZoom: clampReaderZoom(parsed.readerZoom),
+      layerScale:
+        parsed.layerScale === 'small' || parsed.layerScale === 'large'
+          ? parsed.layerScale
+          : 'normal',
     };
   } catch {
     return DEFAULT_PREFERENCES;
@@ -646,7 +724,13 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
     setPreferences((prev) => {
-      const next = { ...prev, ...patch };
+      const next: AppPreferences = {
+        ...prev,
+        ...patch,
+        uiZoom: patch.uiZoom !== undefined ? clampUiZoom(patch.uiZoom) : prev.uiZoom,
+        readerZoom:
+          patch.readerZoom !== undefined ? clampReaderZoom(patch.readerZoom) : prev.readerZoom,
+      };
       try {
         localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
       } catch {
@@ -768,6 +852,11 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     document.title = activeDict.meta.title;
   }, [lang, dir, activeDict.meta.title]);
 
+  // Apply persistent UI zoom cleanly via root font-size so fixed bars & touch coordinates stay accurate
+  useEffect(() => {
+    document.documentElement.style.fontSize = `${preferences.uiZoom}%`;
+  }, [preferences.uiZoom]);
+
   const reloadTranslationFile = useCallback(() => loadLocaleFile(lang), [lang, loadLocaleFile]);
 
   const downloadTranslationFile = useCallback(() => {
@@ -780,7 +869,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(objectUrl);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
   }, [dicts, lang]);
 
   const translateGenre = useCallback(

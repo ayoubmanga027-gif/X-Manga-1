@@ -13,7 +13,7 @@ export const BLUEPRINT_LIMITS = {
   tagsCountMax: 6,
   urlMax: 1024,
   coverDataUrlMax: 260000,
-  pageDataUrlMax: 200000,
+  pageDataUrlMax: 780000,
   commentMax: 800,
   reportDetailsMax: 400,
   adLabelMax: 40,
@@ -22,6 +22,7 @@ export const BLUEPRINT_LIMITS = {
   pagesMax: 120,
   notificationTitleMax: 100,
   notificationMessageMax: 600,
+  adIdentifierMax: 80,
 } as const;
 
 const EXTERNAL_URL_REGEX = /^https?:\/\/[^\s"'<>`]+$/;
@@ -29,13 +30,50 @@ const BUNDLED_ASSET_REGEX = /^\/src\/assets\/images\/[a-zA-Z0-9_\-]+\.(jpg|jpeg|
 const SAFE_COVER_DATA_URL_REGEX = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const CHUNK_POINTER_REGEX = /^chunk:\/\/[a-zA-Z0-9_\-]+\/[0-9]+$/;
 const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
+const AD_IDENTIFIER_REGEX = /^[a-zA-Z0-9_\-]*$/;
 
 export function isValidId(id: string): boolean {
   return id.length >= 1 && id.length <= BLUEPRINT_LIMITS.idMax && VALID_ID_REGEX.test(id);
 }
 
+export function sanitizeAdIdentifier(raw: string | undefined | null): string {
+  const cleaned = (raw || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '');
+  return cleaned.slice(0, BLUEPRINT_LIMITS.adIdentifierMax);
+}
+
+export function isValidAdIdentifier(raw: string | undefined | null): boolean {
+  const val = (raw || '').trim();
+  return val.length <= BLUEPRINT_LIMITS.adIdentifierMax && AD_IDENTIFIER_REGEX.test(val);
+}
+
+const DOMAIN_WITHOUT_SCHEME_REGEX = /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#][^\s"'<>`]*)?$/i;
+const FACEBOOK_HOST_REGEX = /(^|\.)(facebook\.com|fb\.com|fb\.watch|fb\.gg|fbcdn\.net|messenger\.com)$/i;
+
+export function normalizeExternalUrl(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (DOMAIN_WITHOUT_SCHEME_REGEX.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function isFacebookUrl(raw: string | undefined | null): boolean {
+  const normalized = normalizeExternalUrl(raw);
+  if (!normalized || !EXTERNAL_URL_REGEX.test(normalized)) return false;
+  try {
+    const parsed = new URL(normalized);
+    return FACEBOOK_HOST_REGEX.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function isSafeExternalUrl(url: string): boolean {
-  const trimmed = url.trim();
+  const trimmed = normalizeExternalUrl(url);
   return (
     trimmed.length >= 8 &&
     trimmed.length <= BLUEPRINT_LIMITS.urlMax &&
@@ -44,13 +82,13 @@ export function isSafeExternalUrl(url: string): boolean {
 }
 
 export function isOptionalSafeExternalUrl(url: string): boolean {
-  const trimmed = url.trim();
+  const trimmed = normalizeExternalUrl(url);
   if (trimmed === '') return true;
   return isSafeExternalUrl(trimmed);
 }
 
 export function isSafeMediaUrl(url: string): boolean {
-  const trimmed = url.trim();
+  const trimmed = normalizeExternalUrl(url);
   if (trimmed.length < 5 || trimmed.length > BLUEPRINT_LIMITS.urlMax) return false;
   return EXTERNAL_URL_REGEX.test(trimmed) || BUNDLED_ASSET_REGEX.test(trimmed);
 }
@@ -80,7 +118,7 @@ export function isSafeChapterPageUrl(url: string): boolean {
 
 export function sanitizeExternalHref(url: string | undefined | null): string | null {
   if (!url) return null;
-  const trimmed = url.trim();
+  const trimmed = normalizeExternalUrl(url);
   if (!isSafeExternalUrl(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
@@ -93,15 +131,19 @@ export function sanitizeExternalHref(url: string | undefined | null): string | n
   }
 }
 
+const DATA_IMAGE_PREFIX_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,/i;
+
+const SAFE_BLOB_URL_REGEX = /^blob:[^\s"'<>`]+$/;
+
 export function sanitizeMediaSrc(url: string | undefined | null): string | null {
   if (!url) return null;
   const trimmed = url.trim();
-  if (
-    trimmed.length >= 30 &&
-    trimmed.length <= BLUEPRINT_LIMITS.coverDataUrlMax &&
-    SAFE_COVER_DATA_URL_REGEX.test(trimmed)
-  ) {
+  if (!trimmed) return null;
+  if (trimmed.startsWith('blob:') && SAFE_BLOB_URL_REGEX.test(trimmed)) {
     return trimmed;
+  }
+  if (trimmed.length >= 30 && trimmed.length <= 900000 && DATA_IMAGE_PREFIX_REGEX.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '');
   }
   if (!isSafeMediaUrl(trimmed)) return null;
   if (BUNDLED_ASSET_REGEX.test(trimmed)) {

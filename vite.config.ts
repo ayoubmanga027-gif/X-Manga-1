@@ -5,7 +5,8 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
+  const isBuild = command === 'build';
   const basePath = process.env.VITE_BASE_PATH || '/';
   const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
 
@@ -14,9 +15,10 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      ...(process.env.NODE_ENV === 'production' ? [
+      ...(isBuild ? [
         VitePWA({
-          registerType: 'autoUpdate',
+          registerType: 'prompt',
+          injectRegister: null,
           includeAssets: [
             'icon.svg',
             'apple-touch-icon.png',
@@ -59,11 +61,13 @@ export default defineConfig(() => {
             ],
           },
           workbox: {
+            clientsClaim: true,
+            cleanupOutdatedCaches: true,
             maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
             globPatterns: ['**/*.{js,css,html,ico,png,svg,json,woff,woff2}'],
             globIgnores: ['**/node_modules/**/*', 'src/assets/**/*'],
             navigateFallback: `${normalizedBase}index.html`,
-            navigateFallbackDenylist: [/^\/__\/auth\//],
+            navigateFallbackDenylist: [/^\/__\/auth\//, /^\/api\//, /\.zip$/i],
             runtimeCaching: [
               {
                 urlPattern: /\/src\/assets\/images\/.*\.(?:jpg|jpeg|png|webp)$/i,
@@ -110,7 +114,23 @@ export default defineConfig(() => {
             ],
           },
         }),
-      ] : []),
+      ] : [
+        {
+          name: 'pwa-register-dev-stub',
+          resolveId(id: string) {
+            if (id === 'virtual:pwa-register') {
+              return '\0virtual:pwa-register';
+            }
+            return null;
+          },
+          load(id: string) {
+            if (id === '\0virtual:pwa-register') {
+              return 'export function registerSW() { return async () => {}; }';
+            }
+            return null;
+          },
+        },
+      ]),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

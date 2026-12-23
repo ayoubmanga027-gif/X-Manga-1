@@ -1,20 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { ArrowDownUp, ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Flag, Lock, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getCountFromServer,
-  getDocs,
-  getDocsFromCache,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-} from 'firebase/firestore';
-import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Flag, Lock, Trash2 } from 'lucide-react';
-import {
-  db,
   isOfflineOrNetworkError,
   OperationType,
   reportFirestoreError,
@@ -23,6 +9,7 @@ import { localizeChapter, localizeManga, translateTag } from '../i18n/catalogTra
 import { useI18n } from '../i18n/I18nContext';
 import { INITIAL_CHAPTERS } from '../data/seedCatalog';
 import {
+  AdSettings,
   ButtonSettings,
   ChapterItem,
   MangaComment,
@@ -31,10 +18,20 @@ import {
   ReportReason,
   UserProfile,
 } from '../types';
-import { normalizeChapter, normalizeComment } from '../utils/normalize';
+import {
+  deleteCommentDoc,
+  fetchMangaChapters,
+  fetchMangaComments,
+  RateMangaOutcome,
+  submitCommentReport,
+  subscribeMangaChapters,
+  toMillis,
+} from '../services/database';
 import { ReadingHistoryEntry } from '../utils/readingHistory';
-import { BLUEPRINT_LIMITS, clampText, generateSafeId, isOptionalSafeExternalUrl } from '../utils/security';
+import { BLUEPRINT_LIMITS } from '../utils/security';
+import { AdsterraBannerSlot } from './AdsterraBannerSlot';
 import { FacebookActionBar } from './FacebookActionBar';
+import { MangaRatingSection } from './MangaRatingSection';
 import { SafeImage } from './SafeImage';
 import { StarRating } from './StarRating';
 
@@ -45,6 +42,7 @@ interface MangaDetailViewProps {
   userReaction: ReactionType | null;
   userRating: number | null;
   isBookmarked: boolean;
+  adSettings: AdSettings;
   buttonSettings: ButtonSettings;
   focusCommentsInitially?: boolean;
   isSeedPreview: boolean;
@@ -52,7 +50,9 @@ interface MangaDetailViewProps {
   onBack: () => void;
   onReadChapter: (chapter: ChapterItem, allChapters: ChapterItem[]) => void;
   onReact: (manga: MangaItem, reaction: ReactionType) => void;
-  onRate: (manga: MangaItem, stars: number) => Promise<void>;
+  onRate: (manga: MangaItem, stars: number) => Promise<RateMangaOutcome | null>;
+  onRatingStatsSynced?: (mangaId: string, totalSum: number, totalCount: number) => void;
+  onChaptersCountSynced?: (mangaId: string, count: number) => void;
   onToggleBookmark: (manga: MangaItem) => void;
   onSignInPrompt: () => void;
 }
@@ -77,6 +77,7 @@ export function MangaDetailView({
   userReaction,
   userRating,
   isBookmarked,
+  adSettings,
   buttonSettings,
   focusCommentsInitially = false,
   isSeedPreview,
@@ -85,6 +86,8 @@ export function MangaDetailView({
   onReadChapter,
   onReact,
   onRate,
+  onRatingStatsSynced,
+  onChaptersCountSynced,
   onToggleBookmark,
   onSignInPrompt,
 }: MangaDetailViewProps) {
@@ -103,10 +106,16 @@ export function MangaDetailView({
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
   const [chaptersLoading, setChaptersLoading] = useState(true);
   const [chaptersError, setChaptersError] = useState<string | null>(null);
+  const [chaptersRefreshing, setChaptersRefreshing] = useState(false);
+  const [chapterSortOrder, setChapterSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [comments, setComments] = useState<MangaComment[]>([]);
   const [commentsCount, setCommentsCount] = useState(0);
   const [commentsLoading, setCommentsLoading] = useState(true);
   const [ratingPending, setRatingPending] = useState(false);
+  const [liveRatingStats, setLiveRatingStats] = useState<{
+    sum: number;
+    count: number;
+  } | null>(null);
   const [shareCopied, setShareCopied] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [reportingCommentId, setReportingCommentId] = useState<string | null>(null);
@@ -118,99 +127,104 @@ export function MangaDetailView({
   const commentsSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    let active = true;
-    async function loadDetails() {
-      if (isSeedPreview) {
-        const previewChapters = INITIAL_CHAPTERS.filter((c) => c.mangaId === manga.id).map(
-          (c) => ({ ...c })
+    setLiveRatingStats(null);
+  }, [rawManga.id]);
+
+  const effectiveRatingSum = liveRatingStats ? liveRatingStats.sum : rawManga.ratingSum || 0;
+  const effectiveRatingCount = liveRatingStats ? liveRatingStats.count : rawManga.ratingCount || 0;
+
+  const handleRatingStatsSynced = (totalSum: number, totalCount: number) => {
+    setLiveRatingStats({ sum: totalSum, count: totalCount });
+    onRatingStatsSynced?.(rawManga.id, totalSum, totalCount);
+  };
+
+  const refreshChaptersFromServer = async () => {
+    if (isSeedPreview) return;
+    setChaptersRefreshing(true);
+    try {
+      const fresh = await fetchMangaChapters(rawManga.id, 200, true);
+      setChapters(fresh);
+      setChaptersError(null);
+      onChaptersCountSynced?.(rawManga.id, fresh.length);
+    } catch (err) {
+      if (!isOfflineOrNetworkError(err)) {
+        setChaptersError(
+          reportFirestoreError(err, OperationType.LIST, `mangas/${rawManga.id}/chapters`, lang)
         );
+      }
+    } finally {
+      setChaptersRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (isSeedPreview) {
+      const previewChapters = INITIAL_CHAPTERS.filter((c) => c.mangaId === rawManga.id).map(
+        (c) => ({ ...c })
+      );
+      setChapters(previewChapters);
+      setChaptersLoading(false);
+      setChaptersError(null);
+      setComments([]);
+      setCommentsCount(0);
+      setCommentsLoading(false);
+      return;
+    }
+
+    setChaptersLoading(true);
+    setChaptersError(null);
+    setCommentsLoading(true);
+    const chaptersPath = `mangas/${rawManga.id}/chapters`;
+    const commentsPath = `mangas/${rawManga.id}/comments`;
+
+    // Real-time chapters listener so uploads, edits & deletions show immediately.
+    const unsubChapters = subscribeMangaChapters(
+      rawManga.id,
+      200,
+      (loadedChapters) => {
         if (active) {
-          setChapters(previewChapters);
+          setChapters(loadedChapters);
           setChaptersLoading(false);
           setChaptersError(null);
-          setComments([]);
-          setCommentsCount(0);
-          setCommentsLoading(false);
+          onChaptersCountSynced?.(rawManga.id, loadedChapters.length);
         }
-        return;
-      }
-
-      setChaptersLoading(true);
-      setChaptersError(null);
-      setCommentsLoading(true);
-      const chaptersPath = `mangas/${manga.id}/chapters`;
-      const commentsPath = `mangas/${manga.id}/comments`;
-
-      const chQuery = query(
-        collection(db, chaptersPath),
-        orderBy('number', 'asc'),
-        limit(100)
-      );
-      try {
-        const chSnap = await getDocs(chQuery);
+      },
+      (err) => {
+        const readable = reportFirestoreError(err, OperationType.LIST, chaptersPath, lang);
         if (active) {
-          setChapters(
-            chSnap.docs.map((d) =>
-              normalizeChapter(d.id, manga.id, d.data() as Record<string, unknown>)
-            )
-          );
+          setChaptersError(readable);
+          setChaptersLoading(false);
+        }
+      }
+    );
+
+    // Server-fresh sync when reader returns to tab or reconnects (prevents stale PWA cache)
+    const handleSyncFresh = () => {
+      if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
+      void fetchMangaChapters(rawManga.id, 200, true)
+        .then((fresh) => {
+          if (!active) return;
+          setChapters(fresh);
+          setChaptersError(null);
+          onChaptersCountSynced?.(rawManga.id, fresh.length);
+        })
+        .catch(() => {
+          // Listener continues managing state if transient error occurs
+        });
+    };
+    window.addEventListener('online', handleSyncFresh);
+    document.addEventListener('visibilitychange', handleSyncFresh);
+
+    async function loadComments() {
+      try {
+        const { comments: loadedComments, count } = await fetchMangaComments(rawManga.id, 60);
+        if (active) {
+          setComments(loadedComments);
+          setCommentsCount(count);
         }
       } catch (err) {
-        if (isOfflineOrNetworkError(err)) {
-          try {
-            const cachedCh = await getDocsFromCache(chQuery);
-            if (active) {
-              setChapters(
-                cachedCh.docs.map((d) =>
-                  normalizeChapter(d.id, manga.id, d.data() as Record<string, unknown>)
-                )
-              );
-            }
-          } catch {
-            if (active) setChaptersError(reportFirestoreError(err, OperationType.LIST, chaptersPath, lang));
-          }
-        } else {
-          const readable = reportFirestoreError(err, OperationType.LIST, chaptersPath, lang);
-          if (active) setChaptersError(readable);
-        }
-      } finally {
-        if (active) setChaptersLoading(false);
-      }
-
-      const cmQuery = query(
-        collection(db, commentsPath),
-        orderBy('createdAt', 'desc'),
-        limit(40)
-      );
-      try {
-        const [cmSnap, countSnap] = await Promise.all([
-          getDocs(cmQuery),
-          getCountFromServer(collection(db, commentsPath)),
-        ]);
-        if (active) {
-          setComments(
-            cmSnap.docs.map((d) =>
-              normalizeComment(d.id, manga.id, d.data() as Record<string, unknown>)
-            )
-          );
-          setCommentsCount(countSnap.data().count);
-        }
-      } catch (err) {
-        if (isOfflineOrNetworkError(err)) {
-          try {
-            const cachedCm = await getDocsFromCache(cmQuery);
-            if (active) {
-              setComments(
-                cachedCm.docs.map((d) =>
-                  normalizeComment(d.id, manga.id, d.data() as Record<string, unknown>)
-                )
-              );
-              setCommentsCount(cachedCm.docs.length);
-            }
-          } catch {
-            // Keep silent while offline
-          }
-        } else {
+        if (!isOfflineOrNetworkError(err)) {
           const readable = reportFirestoreError(err, OperationType.LIST, commentsPath, lang);
           if (active) setCommentError(readable);
         }
@@ -218,11 +232,29 @@ export function MangaDetailView({
         if (active) setCommentsLoading(false);
       }
     }
-    void loadDetails();
+    void loadComments();
+
     return () => {
       active = false;
+      unsubChapters();
+      window.removeEventListener('online', handleSyncFresh);
+      document.removeEventListener('visibilitychange', handleSyncFresh);
     };
-  }, [manga.id, isSeedPreview]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawManga.id, isSeedPreview, lang]);
+
+  const newestChapter =
+    chapters.length > 0
+      ? [...chapters].sort((a, b) => {
+          const tsA = Math.max(toMillis(a.createdAt), toMillis(a.updatedAt));
+          const tsB = Math.max(toMillis(b.createdAt), toMillis(b.updatedAt));
+          if (tsB !== tsA) return tsB - tsA;
+          return b.number - a.number;
+        })[0]
+      : null;
+
+  const displayedChapters =
+    chapterSortOrder === 'newest' ? [...chapters].reverse() : chapters;
 
   useEffect(() => {
     if (focusCommentsInitially && commentsSectionRef.current) {
@@ -235,9 +267,9 @@ export function MangaDetailView({
   const handleDeleteComment = async (commentId: string) => {
     if (!userProfile) return;
     setCommentError(null);
-    const path = `mangas/${manga.id}/comments/${commentId}`;
+    const path = `mangas/${rawManga.id}/comments/${commentId}`;
     try {
-      await deleteDoc(doc(db, 'mangas', manga.id, 'comments', commentId));
+      await deleteCommentDoc(rawManga.id, commentId);
       setComments((prev) => prev.filter((c) => c.id !== commentId));
       setCommentsCount((c) => Math.max(0, c - 1));
     } catch (err) {
@@ -288,40 +320,31 @@ export function MangaDetailView({
     if (!userProfile || isSeedPreview) return;
     setCommentError(null);
     setSubmittingReport(true);
-    const reportId = generateSafeId('rp');
     try {
-      await setDoc(doc(db, 'reports', reportId), {
-        id: reportId,
-        targetType: 'comment',
-        mangaId: manga.id,
-        mangaTitle: clampText(rawManga.title, BLUEPRINT_LIMITS.titleMax) || 'Manga Series',
-        commentId: cm.id,
-        commentText: clampText(cm.text, BLUEPRINT_LIMITS.commentMax) || '...',
-        commentAuthorId: cm.userId,
-        commentAuthorName: clampText(cm.authorName, BLUEPRINT_LIMITS.displayNameMax) || 'Reader',
-        reporterId: userProfile.uid,
-        reporterName: clampText(userProfile.displayName, BLUEPRINT_LIMITS.displayNameMax) || 'Reader',
+      await submitCommentReport({
+        mangaId: rawManga.id,
+        mangaTitle: rawManga.title,
+        comment: cm,
+        reporterUid: userProfile.uid,
+        reporterName: userProfile.displayName,
         reason: reportReason,
-        details: clampText(reportDetails, BLUEPRINT_LIMITS.reportDetailsMax),
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        details: reportDetails,
       });
       setReportedIds((prev) => ({ ...prev, [cm.id]: true }));
       setReportingCommentId(null);
       setReportDetails('');
       setReportNotice(t.detail.reportSent);
     } catch (err) {
-      setCommentError(reportFirestoreError(err, OperationType.CREATE, `reports/${reportId}`, lang));
+      setCommentError(reportFirestoreError(err, OperationType.CREATE, 'reports', lang));
     } finally {
       setSubmittingReport(false);
     }
   };
 
-  const handleStarRate = async (stars: number) => {
+  const handleStarRate = async (stars: number): Promise<RateMangaOutcome | null> => {
     setRatingPending(true);
     try {
-      await onRate(manga, stars);
+      return await onRate(rawManga, stars);
     } finally {
       setRatingPending(false);
     }
@@ -403,8 +426,8 @@ export function MangaDetailView({
               {buttonSettings.showRatings && manga.allowRatings && (
                 <div className="pt-1">
                   <StarRating
-                    ratingSum={manga.ratingSum || 0}
-                    ratingCount={manga.ratingCount || 0}
+                    ratingSum={effectiveRatingSum}
+                    ratingCount={effectiveRatingCount}
                     userRating={userRating}
                     interactive
                     disabled={ratingPending}
@@ -435,21 +458,39 @@ export function MangaDetailView({
                 const isResuming = Boolean(
                   readingEntry && resumeChapter.id === readingEntry.chapterId
                 );
+                const showLatestCta =
+                  newestChapter && newestChapter.id !== resumeChapter.id;
                 return (
-                  <button
-                    type="button"
-                    onClick={() => onReadChapter(resumeChapter, chapters)}
-                    className="inline-flex items-center gap-2 px-6 py-3 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 border border-blue-500 text-white text-sm font-bold shadow-sm shadow-blue-950/50 transition-all cursor-pointer whitespace-nowrap"
-                  >
-                    <BookOpen className="w-4 h-4" />
-                    <span>
-                      {isResuming
-                        ? isArabic
-                          ? `متابعة الفصل ${resumeChapter.number}`
-                          : `Continue Chapter ${resumeChapter.number}`
-                        : `${readHeroLabel} — ${t.detail.chapterLabel} ${resumeChapter.number}`}
-                    </span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onReadChapter(resumeChapter, chapters)}
+                      className="inline-flex items-center gap-2 px-6 py-3 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 border border-blue-500 text-white text-sm font-bold shadow-sm shadow-blue-950/50 transition-all cursor-pointer whitespace-nowrap"
+                    >
+                      <BookOpen className="w-4 h-4" />
+                      <span>
+                        {isResuming
+                          ? isArabic
+                            ? `متابعة الفصل ${resumeChapter.number}`
+                            : `Continue Chapter ${resumeChapter.number}`
+                          : `${readHeroLabel} — ${t.detail.chapterLabel} ${resumeChapter.number}`}
+                      </span>
+                    </button>
+                    {showLatestCta && newestChapter && (
+                      <button
+                        type="button"
+                        onClick={() => onReadChapter(newestChapter, chapters)}
+                        className="inline-flex items-center gap-2 px-5 py-3 min-h-[46px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 active:scale-[0.98] border border-blue-500/60 text-blue-300 hover:text-white text-sm font-bold transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        <span>
+                          {isArabic
+                            ? `أحدث فصل (#${newestChapter.number})`
+                            : `Latest (#${newestChapter.number})`}
+                        </span>
+                      </button>
+                    )}
+                  </>
                 );
               })()}
               {shareCopied && (
@@ -476,15 +517,73 @@ export function MangaDetailView({
         />
       </div>
 
+      {/* Adsterra Banner strictly above ratings section */}
+      <AdsterraBannerSlot adSettings={adSettings} contextKey={rawManga.id} />
+
+      {buttonSettings.showRatings && manga.allowRatings && (
+        <MangaRatingSection
+          manga={manga}
+          currentUserId={userProfile?.uid ?? null}
+          userRating={userRating}
+          canRate={Boolean(userProfile && userProfile.status !== 'banned')}
+          disabled={ratingPending}
+          onRate={handleStarRate}
+          onStatsSynced={handleRatingStatsSynced}
+          onRequireSignIn={
+            userProfile?.status === 'banned' ? () => void handleStarRate(1) : onSignInPrompt
+          }
+        />
+      )}
+
       {/* Chapters List */}
       <section className="bg-[#121216] border border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-4">
-        <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-          <h2 className="font-display text-lg font-bold text-white">
-            {t.detail.availableChapters}
-          </h2>
-          <span className="font-mono-num text-xs text-zinc-400">
-            {chapters.length} {t.detail.chapterSingle}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+          <div className="flex items-center gap-2.5">
+            <h2 className="font-display text-lg font-bold text-white">
+              {t.detail.availableChapters}
+            </h2>
+            <span className="font-mono-num text-xs text-zinc-400">
+              ({chapters.length} {t.detail.chapterSingle})
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {chapters.length > 1 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setChapterSortOrder((prev) => (prev === 'newest' ? 'oldest' : 'newest'))
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-200 hover:text-white transition-all cursor-pointer whitespace-nowrap"
+              >
+                <ArrowDownUp className="w-3.5 h-3.5 text-blue-400" />
+                <span>
+                  {chapterSortOrder === 'newest'
+                    ? isArabic
+                      ? 'الأحدث أولاً'
+                      : 'Newest first'
+                    : isArabic
+                    ? 'الأقدم أولاً'
+                    : 'Oldest first'}
+                </span>
+              </button>
+            )}
+            {!isSeedPreview && (
+              <button
+                type="button"
+                disabled={chaptersRefreshing}
+                onClick={() => void refreshChaptersFromServer()}
+                title={isArabic ? 'تحديث الفصول' : 'Refresh chapters'}
+                aria-label={isArabic ? 'تحديث الفصول' : 'Refresh chapters'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-200 hover:text-white transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-blue-400 ${chaptersRefreshing ? 'animate-spin' : ''}`}
+                />
+                <span className="hidden sm:inline">{isArabic ? 'تحديث' : 'Refresh'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {chaptersLoading ? (
@@ -494,15 +593,38 @@ export function MangaDetailView({
             ))}
           </div>
         ) : chaptersError ? (
-          <div className="py-8 text-center text-sm text-rose-400">{chaptersError}</div>
+          <div className="py-8 text-center space-y-3">
+            <p className="text-sm text-zinc-300">{chaptersError}</p>
+            <button
+              type="button"
+              onClick={() => void refreshChaptersFromServer()}
+              className="inline-flex items-center gap-2 px-4 py-2 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-xs font-bold text-white transition-all cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{isArabic ? 'إعادة المحاولة' : 'Retry'}</span>
+            </button>
+          </div>
         ) : chapters.length === 0 ? (
-          <div className="py-10 text-center text-sm text-zinc-400">{t.detail.noChapters}</div>
+          <div className="py-10 text-center space-y-3">
+            <p className="text-sm text-zinc-400">{t.detail.noChapters}</p>
+            {!isSeedPreview && (
+              <button
+                type="button"
+                onClick={() => void refreshChaptersFromServer()}
+                className="inline-flex items-center gap-2 px-4 py-2 min-h-[38px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-blue-500/50 text-xs font-semibold text-blue-300 hover:text-white transition-all cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{isArabic ? 'تحقق من الفصول الجديدة' : 'Check for new chapters'}</span>
+              </button>
+            )}
+          </div>
         ) : (
           <div className="divide-y divide-zinc-800/80">
-            {chapters.map((rawChapter) => {
+            {displayedChapters.map((rawChapter) => {
               const chapter = localizeChapter(rawChapter, lang);
               const isRead = Boolean(readingEntry?.readChapterIds.includes(rawChapter.id));
               const isLastRead = readingEntry?.chapterId === rawChapter.id;
+              const isNewest = newestChapter?.id === rawChapter.id;
               return (
                 <button
                   key={chapter.id}
@@ -521,6 +643,11 @@ export function MangaDetailView({
                     <span className="text-sm font-medium text-zinc-100 truncate">
                       {chapter.title}
                     </span>
+                    {isNewest && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 text-[10px] font-bold text-white shrink-0 whitespace-nowrap">
+                        <span>{isArabic ? 'جديد' : 'New'}</span>
+                      </span>
+                    )}
                     {isRead && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600/20 border border-blue-500/40 text-[10px] font-bold text-blue-300 shrink-0 whitespace-nowrap">
                         <CheckCircle2 className="w-3 h-3" />

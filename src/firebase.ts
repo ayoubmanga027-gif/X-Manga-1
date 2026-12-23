@@ -1,12 +1,17 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  setPersistence,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -18,10 +23,15 @@ function createFirestoreInstance() {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+        ...(typeof window !== 'undefined'
+          ? {
+              experimentalForceLongPolling: true,
+              experimentalLongPollingOptions: { timeoutSeconds: 20 },
+              useFetchStreams: false,
+            }
+          : {}),
+        ignoreUndefinedProperties: true,
+        localCache: memoryLocalCache(),
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -32,6 +42,12 @@ function createFirestoreInstance() {
 
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
+// Persist Google Sign-In across app restarts, refreshes, and offline / *6 sessions
+void setPersistence(auth, indexedDBLocalPersistence).catch(() =>
+  setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Keep default Firebase persistence if storage is restricted
+  })
+);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -116,7 +132,7 @@ export function getReadableFirestoreError(error: unknown, lang: 'ar' | 'en' = 'a
     return `Database request failed${suffix}. Please try again.`;
   }
   if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
-    return 'ليس لديك صلاحية تنفيذ هذه العملية أو تم تقييد الحساب (تأكد من تسجيل الدخول بحساب المالك).';
+    return 'ليس لديك صلاحية تنفيذ هذه العملية أو أن الحساب غير مفعّل/مقيّد حالياً. تأكد من تسجيل الدخول بحساب Google مفعّل وحاول مجدداً.';
   }
   if (lower.includes('unauthenticated')) {
     return 'انتهت جلسة تسجيل الدخول. يرجى تسجيل الدخول بحساب Google مرة أخرى.';
@@ -177,7 +193,7 @@ export function handleFirestoreError(
   throw new Error(getReadableFirestoreError(error));
 }
 
-export async function testConnection(): Promise<boolean> {
+export async function testConnection(isRetry = false): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
@@ -185,11 +201,34 @@ export async function testConnection(): Promise<boolean> {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const isOfflineErr =
+      isOfflineOrNetworkError(error) ||
+      (error instanceof Error && error.message.toLowerCase().includes('the client is offline'));
+
+    if (isOfflineErr && !isRetry && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 2500));
+      return testConnection(true);
+    }
+
+    if (
+      isOfflineErr &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+      error instanceof Error &&
+      error.message.toLowerCase().includes('the client is offline')
+    ) {
+      console.warn(
+        'Firestore could not establish a live server connection yet; continuing with offline cache.'
+      );
     }
     return false;
   }
 }
 
-void testConnection();
+// Slightly defer connectivity check so it does not compete with initial app boot / catalog load
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 2500);
+} else {
+  void testConnection();
+}

@@ -61,7 +61,7 @@ export function AdButtonsBar({ adSettings, previewMode = false }: AdButtonsBarPr
                 href={btn.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="group flex items-center justify-between gap-2 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#07090F] hover:bg-blue-600 active:bg-blue-700 border border-blue-500/40 hover:border-blue-400 text-zinc-100 hover:text-white text-sm font-bold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 active:scale-[0.98]"
+                className="group flex items-center justify-between gap-2 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#07090F] hover:bg-blue-600 active:bg-blue-700 border border-blue-500/40 hover:border-blue-400 text-zinc-100 hover:text-white text-sm font-bold transition-[transform,background-color,border-color,color] duration-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 active:scale-[0.97]"
               >
                 <span className="truncate">{btn.label}</span>
                 <ExternalLink className="w-4 h-4 text-blue-400 group-hover:text-white shrink-0" />

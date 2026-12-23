@@ -8,23 +8,11 @@ import {
   User,
 } from 'firebase/auth';
 import {
-  collection,
-  deleteDoc,
   doc,
   getDoc,
-  getDocFromCache,
-  getDocs,
-  getDocsFromCache,
-  increment,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   Award,
@@ -35,6 +23,7 @@ import {
   Clock,
   FileText,
   LogOut,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -52,6 +41,8 @@ import { MangaDetailView } from './components/MangaDetailView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { ActiveTab, Navbar } from './components/Navbar';
 import { NotificationsModal } from './components/NotificationsModal';
+import { AppEntrySplash } from './components/AppEntrySplash';
+import { AppUpdateManager } from './components/AppUpdateManager';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SafeImage } from './components/SafeImage';
 import { SideControlDrawer } from './components/SideControlDrawer';
@@ -60,8 +51,6 @@ import {
   BUNDLED_ARTWORK,
   DEFAULT_AD_SETTINGS,
   DEFAULT_BUTTON_SETTINGS,
-  INITIAL_CHAPTERS,
-  INITIAL_MANGAS,
 } from './data/seedCatalog';
 import {
   auth,
@@ -71,28 +60,41 @@ import {
   OperationType,
   reportFirestoreError,
 } from './firebase';
-import { localizeManga } from './i18n/catalogTranslations';
+import { localizeChapter, localizeManga } from './i18n/catalogTranslations';
 import { useI18n } from './i18n/I18nContext';
 import {
   AdSettings,
-  BookmarkItem,
   ButtonSettings,
   ChapterItem,
   MangaItem,
-  MangaLike,
-  MangaRating,
   ReactionType,
   UserNotification,
   UserProfile,
 } from './types';
 import {
-  normalizeAdSettings,
-  normalizeButtonSettings,
-  normalizeChapter,
-  normalizeManga,
-  normalizeUserNotification,
-  normalizeUserProfile,
-} from './utils/normalize';
+  deleteNotificationDoc,
+  fetchAllMangas,
+  fetchGlobalSettings,
+  fetchLatestChaptersAndCounts,
+  fetchMangaChapters,
+  fetchRealRatingsSummaryMap,
+  fetchUserBookmarks,
+  fetchUserInteractionsForMangas,
+  LatestChapterEntry,
+  markAllNotificationsRead,
+  markNotificationRead,
+  rateMangaTransaction,
+  RateMangaOutcome,
+  reactToManga,
+  recordChapterView,
+  subscribeAllMangas,
+  subscribeGlobalSettings,
+  subscribeMangaChapters,
+  subscribeUserNotifications,
+  toggleBookmarkDoc,
+  toMillis,
+} from './services/database';
+import { normalizeUserProfile } from './utils/normalize';
 import {
   clearAllReadingHistory,
   getSortedReadingHistory,
@@ -103,27 +105,107 @@ import {
   upsertReadingProgress,
 } from './utils/readingHistory';
 import {
+  isLowDataOrOffline,
+  loadCatalogSnapshot,
+  saveCatalogSnapshot,
+} from './utils/offlineChapterCache';
+import { isChapterUploadBusy } from './utils/networkHealth';
+import {
   ADMIN_ROOT_EMAIL,
   BLUEPRINT_LIMITS,
   clampText,
   isOptionalSafeExternalUrl,
 } from './utils/security';
 
+const CACHED_USER_PROFILE_KEY = 'xmanga_cached_user_profile_v1';
+
+function loadCachedUserProfile(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid) return null;
+    return {
+      uid: parsed.uid,
+      displayName: typeof parsed.displayName === 'string' && parsed.displayName ? parsed.displayName : 'قارئ',
+      email: typeof parsed.email === 'string' ? parsed.email : '',
+      photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl : '',
+      role: parsed.role === 'admin' || parsed.role === 'moderator' ? parsed.role : 'reader',
+      status: parsed.status === 'banned' ? 'banned' : 'active',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedUserProfile(profile: UserProfile | null): void {
+  try {
+    if (!profile) {
+      localStorage.removeItem(CACHED_USER_PROFILE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      CACHED_USER_PROFILE_KEY,
+      JSON.stringify({
+        uid: profile.uid,
+        displayName: profile.displayName,
+        email: profile.email,
+        photoUrl: profile.photoUrl,
+        role: profile.role,
+        status: profile.status,
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function App() {
-  const { lang, isArabic, t, translateGenre } = useI18n();
+  const { lang, isArabic, t, preferences, translateGenre } = useI18n();
+  const catalogGridClass =
+    preferences.layerScale === 'small'
+      ? 'grid grid-cols-1 min-[520px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 gap-4'
+      : preferences.layerScale === 'large'
+      ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7'
+      : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6';
+  const historyGridClass =
+    preferences.layerScale === 'small'
+      ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3'
+      : preferences.layerScale === 'large'
+      ? 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5'
+      : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4';
   const langRef = useRef(lang);
   langRef.current = lang;
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(() => loadCachedUserProfile());
   const [authLoading, setAuthLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [sideDrawerOpen, setSideDrawerOpen] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('xmanga_active_tab');
+      if (
+        saved === 'admin' ||
+        saved === 'home' ||
+        saved === 'library' ||
+        saved === 'topRated' ||
+        saved === 'bookmarks' ||
+        saved === 'account' ||
+        saved === 'terms'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'home';
+  });
   const [mangas, setMangas] = useState<MangaItem[]>([]);
   const [mangasLoading, setMangasLoading] = useState(true);
   const [isSeedPreview, setIsSeedPreview] = useState(false);
+  const [catalogOfflineEmpty, setCatalogOfflineEmpty] = useState(false);
   const [adSettings, setAdSettings] = useState<AdSettings>(DEFAULT_AD_SETTINGS);
   const [buttonSettings, setButtonSettings] = useState<ButtonSettings>(DEFAULT_BUTTON_SETTINGS);
 
@@ -146,6 +228,8 @@ export default function App() {
   const [readingHistory, setReadingHistory] = useState<ReadingHistoryMap>(() =>
     loadReadingHistory()
   );
+  const [latestChapters, setLatestChapters] = useState<LatestChapterEntry[]>([]);
+  const [serverCatalogSig, setServerCatalogSig] = useState('');
   const viewedChaptersRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string) => {
@@ -168,6 +252,20 @@ export default function App() {
   }, [isAdmin, firebaseUser, userProfile]);
 
   const canAccessPanel = isAdmin || isModerator;
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem('xmanga_active_tab', activeTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (authReady && activeTab === 'admin' && !canAccessPanel) {
+      setActiveTab('home');
+    }
+  }, [authReady, activeTab, canAccessPanel]);
 
   // Complete Google Sign-In redirect flow if popup fell back to redirect
   useEffect(() => {
@@ -198,15 +296,21 @@ export default function App() {
   }, [showToast]);
 
   // 1. Auth readiness gate & profile synchronization
+  const prevAuthUidRef = useRef<string | null>(null);
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (!user) {
-        setUserProfile(null);
+      const nextUid = user?.uid ?? null;
+      if (prevAuthUidRef.current !== nextUid) {
+        prevAuthUidRef.current = nextUid;
         setBookmarkedIds({});
         setUserReactions({});
         setUserRatings({});
         setNotifications([]);
+      }
+      setFirebaseUser(user);
+      if (!user) {
+        setUserProfile(null);
+        saveCachedUserProfile(null);
         setAuthReady(true);
         return;
       }
@@ -258,6 +362,7 @@ export default function App() {
             }
           }
           setUserProfile(normalized);
+          saveCachedUserProfile(normalized);
         } else {
           if (user.emailVerified) {
             await setDoc(userRef, {
@@ -267,9 +372,11 @@ export default function App() {
             });
           }
           setUserProfile(fallbackProfile);
+          saveCachedUserProfile(fallbackProfile);
         }
       } catch (err) {
         setUserProfile(fallbackProfile);
+        saveCachedUserProfile(fallbackProfile);
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (!msg.includes('offline') && !msg.includes('unavailable')) {
           const readable = reportFirestoreError(err, OperationType.WRITE, userPath, langRef.current);
@@ -282,109 +389,251 @@ export default function App() {
     return unsubscribe;
   }, [showToast]);
 
-  // 2. Load manga catalog & global settings (ads + buttons)
-  const fetchMangas = useCallback(async () => {
-    setMangasLoading(true);
-    try {
-      const q = query(collection(db, 'mangas'), orderBy('createdAt', 'desc'), limit(40));
-      const snap = await getDocs(q);
-      if (snap.empty) {
-        setIsSeedPreview(true);
-        setMangas(INITIAL_MANGAS.map((m) => ({ ...m })));
-      } else {
-        setIsSeedPreview(false);
-        setMangas(
-          snap.docs.map((d) => normalizeManga(d.id, d.data() as Record<string, unknown>))
-        );
+  // Caches of authoritative totals computed directly from /ratings and /chapters
+  // so stale parent counters never overwrite the true counts across devices/accounts.
+  const realRatingsRef = useRef<Record<string, { sum: number; count: number }>>({});
+  const exactChapterCountsRef = useRef<Record<string, number>>({});
+
+  const applyRealRatings = useCallback((items: MangaItem[]): MangaItem[] => {
+    const ratingMap = realRatingsRef.current;
+    const chapterMap = exactChapterCountsRef.current;
+    return items.map((m) => {
+      const real = ratingMap[m.id];
+      const realChCount = chapterMap[m.id];
+      const nextSum =
+        real && (real.count > 0 || (m.ratingCount || 0) === 0) ? real.sum : m.ratingSum;
+      const nextCount =
+        real && (real.count > 0 || (m.ratingCount || 0) === 0) ? real.count : m.ratingCount;
+      const nextChapters = typeof realChCount === 'number' ? realChCount : m.chaptersCount;
+      if (nextSum === m.ratingSum && nextCount === m.ratingCount && nextChapters === m.chaptersCount) {
+        return m;
       }
-    } catch (err) {
-      if (isOfflineOrNetworkError(err)) {
-        try {
-          const cachedSnap = await getDocsFromCache(
-            query(collection(db, 'mangas'), orderBy('createdAt', 'desc'), limit(40))
-          );
-          if (!cachedSnap.empty) {
-            setIsSeedPreview(false);
-            setMangas(
-              cachedSnap.docs.map((d) => normalizeManga(d.id, d.data() as Record<string, unknown>))
-            );
-            return;
-          }
-        } catch {
-          // Cache empty while offline; fall back to starter catalog preview below.
-        }
+      return { ...m, ratingSum: nextSum, ratingCount: nextCount, chaptersCount: nextChapters };
+    });
+  }, []);
+
+  const handleChaptersCountSynced = useCallback((mangaId: string, count: number) => {
+    if (exactChapterCountsRef.current[mangaId] === count) return;
+    exactChapterCountsRef.current = {
+      ...exactChapterCountsRef.current,
+      [mangaId]: count,
+    };
+    setMangas((curr) =>
+      curr.map((m) =>
+        m.id === mangaId && m.chaptersCount !== count ? { ...m, chaptersCount: count } : m
+      )
+    );
+    setSelectedManga((curr) =>
+      curr && curr.id === mangaId && curr.chaptersCount !== count
+        ? { ...curr, chaptersCount: count }
+        : curr
+    );
+  }, []);
+
+  const handleRatingStatsSynced = useCallback(
+    (mangaId: string, totalSum: number, totalCount: number) => {
+      const prev = realRatingsRef.current[mangaId];
+      if (prev && prev.sum === totalSum && prev.count === totalCount) return;
+      realRatingsRef.current = {
+        ...realRatingsRef.current,
+        [mangaId]: { sum: totalSum, count: totalCount },
+      };
+      setMangas((curr) =>
+        curr.map((m) =>
+          m.id === mangaId && (m.ratingSum !== totalSum || m.ratingCount !== totalCount)
+            ? { ...m, ratingSum: totalSum, ratingCount: totalCount }
+            : m
+        )
+      );
+      setSelectedManga((curr) =>
+        curr && curr.id === mangaId && (curr.ratingSum !== totalSum || curr.ratingCount !== totalCount)
+          ? { ...curr, ratingSum: totalSum, ratingCount: totalCount }
+          : curr
+      );
+    },
+    []
+  );
+
+  // Hydrate Home catalog instantaneously from IndexedDB snapshot (0ms on *6 / 0 balance / offline)
+  useEffect(() => {
+    let active = true;
+    void loadCatalogSnapshot()
+      .then((snapshot) => {
+        if (!active || !snapshot || snapshot.length === 0) return;
+        setMangas((curr) => (curr.length === 0 ? snapshot : curr));
+        setCatalogOfflineEmpty(false);
+        setMangasLoading(false);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 2. Load manga catalog & global settings (ads + buttons) via organized DB layer
+  const fetchMangas = useCallback(async () => {
+    setMangasLoading((prev) => (prev ? prev : false));
+    try {
+      const { mangas: loaded, fromCache } = await fetchAllMangas(100);
+      if (loaded.length > 0) {
+        setIsSeedPreview(false);
+        setCatalogOfflineEmpty(false);
+        setServerCatalogSig(
+          loaded.map((m) => `${m.id}:${m.chaptersCount || 0}:${toMillis(m.updatedAt)}`).join('|')
+        );
+        const merged = applyRealRatings(loaded);
+        setMangas(merged);
+        void saveCatalogSnapshot(merged);
+        return;
+      }
+
+      const cachedSnapshot = await loadCatalogSnapshot().catch(() => null);
+      if (cachedSnapshot && cachedSnapshot.length > 0) {
+        const mergedSnapshot = applyRealRatings(cachedSnapshot);
+        setMangas((prev) => (prev.length > 0 ? prev : mergedSnapshot));
+        setIsSeedPreview(false);
+        setCatalogOfflineEmpty(false);
+        return;
+      }
+
+      if (!fromCache) {
+        setIsSeedPreview(true);
+        setCatalogOfflineEmpty(false);
+        setServerCatalogSig('');
+        setMangas([]);
+      } else {
         setMangas((prev) => {
           if (prev.length === 0) {
-            setIsSeedPreview(true);
-            return INITIAL_MANGAS.map((m) => ({ ...m }));
+            setCatalogOfflineEmpty(true);
           }
           return prev;
         });
-        return;
       }
-      const readable = reportFirestoreError(err, OperationType.LIST, 'mangas', langRef.current);
-      setMangas((prev) => {
-        if (prev.length === 0) {
-          setIsSeedPreview(true);
-          return INITIAL_MANGAS.map((m) => ({ ...m }));
-        }
-        return prev;
-      });
-      showToast(readable);
+    } catch (err) {
+      const cachedSnapshot = await loadCatalogSnapshot().catch(() => null);
+      if (cachedSnapshot && cachedSnapshot.length > 0) {
+        const mergedSnapshot = applyRealRatings(cachedSnapshot);
+        setMangas((prev) => (prev.length > 0 ? prev : mergedSnapshot));
+        setCatalogOfflineEmpty(false);
+        setIsSeedPreview(false);
+      } else {
+        setMangas((prev) => {
+          if (prev.length === 0) {
+            setCatalogOfflineEmpty(true);
+          }
+          return prev;
+        });
+      }
+      if (!isOfflineOrNetworkError(err)) {
+        const readable = reportFirestoreError(err, OperationType.LIST, 'mangas', langRef.current);
+        showToast(readable);
+      }
     } finally {
       setMangasLoading(false);
     }
-  }, [showToast]);
+  }, [applyRealRatings, showToast]);
 
   useEffect(() => {
-    void fetchMangas();
     async function loadSettings() {
-      const adsRef = doc(db, 'settings', 'ads');
-      const btnsRef = doc(db, 'settings', 'buttons');
       try {
-        const [adsSnap, btnsSnap] = await Promise.all([getDoc(adsRef), getDoc(btnsRef)]);
-        if (adsSnap.exists()) {
-          setAdSettings(normalizeAdSettings(adsSnap.data() as Record<string, unknown>));
-        }
-        if (btnsSnap.exists()) {
-          setButtonSettings(normalizeButtonSettings(btnsSnap.data() as Record<string, unknown>));
-        }
+        const { adSettings: ads, buttonSettings: btns } = await fetchGlobalSettings();
+        if (ads) setAdSettings(ads);
+        if (btns) setButtonSettings(btns);
       } catch (err) {
-        if (isOfflineOrNetworkError(err)) {
-          try {
-            const [cachedAds, cachedBtns] = await Promise.allSettled([
-              getDocFromCache(adsRef),
-              getDocFromCache(btnsRef),
-            ]);
-            if (cachedAds.status === 'fulfilled' && cachedAds.value.exists()) {
-              setAdSettings(
-                normalizeAdSettings(cachedAds.value.data() as Record<string, unknown>)
-              );
-            }
-            if (cachedBtns.status === 'fulfilled' && cachedBtns.value.exists()) {
-              setButtonSettings(
-                normalizeButtonSettings(cachedBtns.value.data() as Record<string, unknown>)
-              );
-            }
-          } catch {
-            // Keep default settings silently while offline
-          }
-          return;
+        if (!isOfflineOrNetworkError(err)) {
+          reportFirestoreError(err, OperationType.GET, 'settings', langRef.current);
         }
-        reportFirestoreError(err, OperationType.GET, 'settings', langRef.current);
       }
     }
-    void loadSettings();
 
+    // Real-time listeners keep Home, Search, Detail, Reader & Dashboard instantly in sync with Firebase.
+    const unsubMangas = subscribeAllMangas(
+      100,
+      (liveItems, meta) => {
+        if (liveItems.length > 0) {
+          setIsSeedPreview(false);
+          setCatalogOfflineEmpty(false);
+          setServerCatalogSig(
+            liveItems
+              .map((m) => `${m.id}:${m.chaptersCount || 0}:${toMillis(m.updatedAt)}`)
+              .join('|')
+          );
+          const merged = applyRealRatings(liveItems);
+          setMangas(merged);
+          setMangasLoading(false);
+          void saveCatalogSnapshot(merged);
+        } else if (meta.fromCache) {
+          // Weak/offline initial cache snapshot is empty: preserve real IndexedDB cache or show retry state instead of old demo series
+          void loadCatalogSnapshot()
+            .then((cachedSnapshot) => {
+              if (cachedSnapshot && cachedSnapshot.length > 0) {
+                const mergedSnapshot = applyRealRatings(cachedSnapshot);
+                setMangas((prev) => (prev.length > 0 ? prev : mergedSnapshot));
+                setCatalogOfflineEmpty(false);
+                setIsSeedPreview(false);
+              } else {
+                setMangas((prev) => {
+                  if (prev.length === 0) {
+                    setCatalogOfflineEmpty(true);
+                  }
+                  return prev;
+                });
+              }
+            })
+            .catch(() => {
+              setMangas((prev) => {
+                if (prev.length === 0) {
+                  setCatalogOfflineEmpty(true);
+                }
+                return prev;
+              });
+            })
+            .finally(() => {
+              setMangasLoading(false);
+            });
+        } else {
+          setIsSeedPreview(true);
+          setCatalogOfflineEmpty(false);
+          setServerCatalogSig('');
+          setMangas([]);
+          setMangasLoading(false);
+        }
+      },
+      (err) => {
+        // Fallback to one-shot fetch (handles offline cache seamlessly)
+        void fetchMangas();
+        if (!isOfflineOrNetworkError(err)) {
+          reportFirestoreError(err, OperationType.LIST, 'mangas', langRef.current);
+        }
+      }
+    );
+
+    const unsubSettings = subscribeGlobalSettings(
+      (ads) => setAdSettings(ads),
+      (btns) => setButtonSettings(btns),
+      (err) => {
+        if (!isOfflineOrNetworkError(err)) {
+          reportFirestoreError(err, OperationType.GET, 'settings', langRef.current);
+        }
+      }
+    );
+
+    let lastReconnectSync = 0;
     const handleOnline = () => {
+      if (isChapterUploadBusy()) return;
+      const now = Date.now();
+      if (now - lastReconnectSync < 5000) return;
+      lastReconnectSync = now;
       void fetchMangas();
       void loadSettings();
     };
     window.addEventListener('online', handleOnline);
     return () => {
+      unsubMangas();
+      unsubSettings();
       window.removeEventListener('online', handleOnline);
     };
-  }, [fetchMangas]);
+  }, [fetchMangas, applyRealRatings]);
 
   // 3. Load signed-in user's bookmarks, reactions, and 5-star ratings
   useEffect(() => {
@@ -392,35 +641,13 @@ export default function App() {
     const uid = firebaseUser.uid;
 
     async function loadUserBookmarks() {
-      const bmQuery = query(collection(db, 'users', uid, 'bookmarks'), limit(50));
       try {
-        const bmSnap = await getDocs(bmQuery);
-        const bmMap: Record<string, boolean> = {};
-        bmSnap.docs.forEach((d) => {
-          const item = d.data() as BookmarkItem;
-          if (item?.mangaId) {
-            bmMap[item.mangaId] = true;
-          }
-        });
+        const bmMap = await fetchUserBookmarks(uid);
         setBookmarkedIds(bmMap);
       } catch (err) {
-        if (isOfflineOrNetworkError(err)) {
-          try {
-            const cachedBm = await getDocsFromCache(bmQuery);
-            const bmMap: Record<string, boolean> = {};
-            cachedBm.docs.forEach((d) => {
-              const item = d.data() as BookmarkItem;
-              if (item?.mangaId) {
-                bmMap[item.mangaId] = true;
-              }
-            });
-            setBookmarkedIds(bmMap);
-          } catch {
-            // Keep current bookmarks while offline
-          }
-          return;
+        if (!isOfflineOrNetworkError(err)) {
+          reportFirestoreError(err, OperationType.LIST, `users/${uid}/bookmarks`, langRef.current);
         }
-        reportFirestoreError(err, OperationType.LIST, `users/${uid}/bookmarks`, langRef.current);
       }
     }
     void loadUserBookmarks();
@@ -433,27 +660,16 @@ export default function App() {
       return;
     }
     const uid = firebaseUser.uid;
-    const notifQuery = query(
-      collection(db, 'users', uid, 'notifications'),
-      orderBy('createdAt', 'desc'),
-      limit(30)
-    );
-    const unsubscribe = onSnapshot(
-      notifQuery,
-      (snap) => {
-        setNotifications(
-          snap.docs.map((d) =>
-            normalizeUserNotification(d.id, uid, d.data() as Record<string, unknown>)
-          )
-        );
-      },
+    return subscribeUserNotifications(
+      uid,
+      50,
+      (sorted) => setNotifications(sorted),
       (err) => {
         if (!isOfflineOrNetworkError(err)) {
           reportFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`, langRef.current);
         }
       }
     );
-    return unsubscribe;
   }, [authReady, firebaseUser]);
 
   const mangaIdsKey = useMemo(() => mangas.map((m) => m.id).join(','), [mangas]);
@@ -461,52 +677,158 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !firebaseUser || isSeedPreview || mangas.length === 0) return;
     const uid = firebaseUser.uid;
-    const snapshotMangas = mangas;
+    const ids = mangas.map((m) => m.id);
     let active = true;
 
     async function loadUserInteractions() {
-      const reactMap: Record<string, ReactionType> = {};
-      const rateMap: Record<string, number> = {};
-      const chunkSize = 12;
-
-      for (let i = 0; i < snapshotMangas.length; i += chunkSize) {
-        if (!active) return;
-        const slice = snapshotMangas.slice(i, i + chunkSize);
-        const results = await Promise.all(
-          slice.map(async (m) => {
-            try {
-              const [likeSnap, rateSnap] = await Promise.all([
-                getDoc(doc(db, 'mangas', m.id, 'likes', uid)),
-                getDoc(doc(db, 'mangas', m.id, 'ratings', uid)),
-              ]);
-              return {
-                mangaId: m.id,
-                reaction: likeSnap.exists() ? (likeSnap.data() as MangaLike).reaction : null,
-                rating: rateSnap.exists() ? (rateSnap.data() as MangaRating).rating : null,
-              };
-            } catch {
-              return null;
-            }
-          })
-        );
-        results.forEach((r) => {
-          if (!r) return;
-          if (r.reaction) reactMap[r.mangaId] = r.reaction;
-          if (r.rating) rateMap[r.mangaId] = r.rating;
-        });
-      }
-
+      const { reactions, ratings } = await fetchUserInteractionsForMangas(uid, ids);
       if (active) {
-        setUserReactions(reactMap);
-        setUserRatings(rateMap);
+        setUserReactions(reactions);
+        setUserRatings(ratings);
       }
     }
-    void loadUserInteractions();
+    const timer = window.setTimeout(() => {
+      if (active && !isChapterUploadBusy()) {
+        void loadUserInteractions();
+      }
+    }, 1800);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, firebaseUser, isSeedPreview, mangaIdsKey]);
+
+  // 3C. Reconcile real rating sums & counts across catalog cards and Top Rated
+  useEffect(() => {
+    if (isSeedPreview || mangas.length === 0) return;
+    let active = true;
+    const snapshotMangas = mangas;
+
+    async function syncRealCatalogRatings() {
+      if (isChapterUploadBusy()) return;
+      const map = await fetchRealRatingsSummaryMap(snapshotMangas, 40);
+      if (!active || Object.keys(map).length === 0) return;
+      realRatingsRef.current = { ...realRatingsRef.current, ...map };
+      setMangas((curr) =>
+        curr.map((m) => {
+          const real = map[m.id];
+          if (!real) return m;
+          if (real.count === 0 && (m.ratingCount || 0) === 0) return m;
+          if (real.count === m.ratingCount && real.sum === m.ratingSum) return m;
+          return { ...m, ratingSum: real.sum, ratingCount: real.count };
+        })
+      );
+    }
+
+    const timer = window.setTimeout(() => {
+      if (active && !isChapterUploadBusy()) {
+        void syncRealCatalogRatings();
+      }
+    }, 2400);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSeedPreview, mangaIdsKey]);
+
+  // 3D. Automatically discover newly published chapters & sync exact chapter counts.
+  // Keyed strictly on serverCatalogSig so local exact-count patches never trigger a double fetch loop.
+  useEffect(() => {
+    if (isSeedPreview || mangas.length === 0) {
+      setLatestChapters([]);
+      return;
+    }
+
+    let active = true;
+    const snapshotMangas = mangas;
+    let lastResumeSyncTs = 0;
+
+    const loadLatest = async (preferServer: boolean) => {
+      try {
+        const { latestChapters: latest, exactCounts } = await fetchLatestChaptersAndCounts(
+          snapshotMangas,
+          { maxSeries: 30, maxLatest: 8, preferServer }
+        );
+        if (!active) return;
+        setLatestChapters(latest);
+        if (Object.keys(exactCounts).length > 0) {
+          exactChapterCountsRef.current = {
+            ...exactChapterCountsRef.current,
+            ...exactCounts,
+          };
+          setMangas((curr) =>
+            curr.map((m) => {
+              const realCh = exactCounts[m.id];
+              if (typeof realCh !== 'number' || realCh === m.chaptersCount) return m;
+              return { ...m, chaptersCount: realCh };
+            })
+          );
+        }
+      } catch {
+        // Keep current feed silently on transient network error
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      if (active && !isChapterUploadBusy()) {
+        void loadLatest(false);
+      }
+    }, 1200);
+
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'hidden' || isChapterUploadBusy()) return;
+      const now = Date.now();
+      if (now - lastResumeSyncTs < 5000) return;
+      lastResumeSyncTs = now;
+      void loadLatest(true);
+    };
+    window.addEventListener('online', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
+
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.removeEventListener('online', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSeedPreview, serverCatalogSig]);
+
+  // 3E. Real-time chapter list inside ChapterReader so newly published chapters appear live
+  const activeReadingMangaId = readingState?.manga.id ?? null;
+  useEffect(() => {
+    if (!activeReadingMangaId || isSeedPreview) return;
+    let active = true;
+
+    const unsub = subscribeMangaChapters(
+      activeReadingMangaId,
+      200,
+      (liveChapters) => {
+        if (!active) return;
+        handleChaptersCountSynced(activeReadingMangaId, liveChapters.length);
+        setReadingState((prev) => {
+          if (!prev || prev.manga.id !== activeReadingMangaId) return prev;
+          const updatedActive =
+            liveChapters.find((c) => c.id === prev.chapter.id) || prev.chapter;
+          return {
+            ...prev,
+            chapter: updatedActive,
+            allChapters: liveChapters,
+          };
+        });
+      },
+      () => {
+        // Keep existing chapter state silently on transient error
+      }
+    );
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [activeReadingMangaId, isSeedPreview, handleChaptersCountSynced]);
 
   const handleSignIn = async () => {
     setAuthLoading(true);
@@ -585,6 +907,12 @@ export default function App() {
   };
 
   const handleReact = async (manga: MangaItem, reaction: ReactionType) => {
+    if (!authReady) {
+      showToast(
+        isArabic ? 'جاري التحقق من حسابك...' : 'Verifying your account...'
+      );
+      return;
+    }
     if (!firebaseUser || !userProfile) {
       showToast(
         isArabic
@@ -610,47 +938,20 @@ export default function App() {
 
     const uid = firebaseUser.uid;
     const current = userReactions[manga.id] || null;
-    const likeRef = doc(db, 'mangas', manga.id, 'likes', uid);
-    const mangaRef = doc(db, 'mangas', manga.id);
 
     try {
-      if (current === reaction) {
-        if (manga.likesCount > 0) {
-          const batch = writeBatch(db);
-          batch.delete(likeRef);
-          batch.update(mangaRef, { likesCount: increment(-1) });
-          await batch.commit();
-        } else {
-          await deleteDoc(likeRef);
-        }
-
-        setUserReactions((prev) => {
-          const next = { ...prev };
-          delete next[manga.id];
-          return next;
-        });
+      const { nextReaction, likesDelta } = await reactToManga(manga, reaction, current, uid);
+      setUserReactions((prev) => {
+        const next = { ...prev };
+        if (nextReaction) next[manga.id] = nextReaction;
+        else delete next[manga.id];
+        return next;
+      });
+      if (likesDelta !== 0) {
         setMangas((prev) =>
           prev.map((m) =>
-            m.id === manga.id ? { ...m, likesCount: Math.max(0, m.likesCount - 1) } : m
+            m.id === manga.id ? { ...m, likesCount: Math.max(0, m.likesCount + likesDelta) } : m
           )
-        );
-      } else if (current) {
-        await updateDoc(likeRef, { reaction });
-        setUserReactions((prev) => ({ ...prev, [manga.id]: reaction }));
-      } else {
-        const batch = writeBatch(db);
-        batch.set(likeRef, {
-          userId: uid,
-          mangaId: manga.id,
-          reaction,
-          createdAt: serverTimestamp(),
-        });
-        batch.update(mangaRef, { likesCount: increment(1) });
-        await batch.commit();
-
-        setUserReactions((prev) => ({ ...prev, [manga.id]: reaction }));
-        setMangas((prev) =>
-          prev.map((m) => (m.id === manga.id ? { ...m, likesCount: m.likesCount + 1 } : m))
         );
       }
     } catch (err) {
@@ -664,7 +965,13 @@ export default function App() {
     }
   };
 
-  const handleRate = async (manga: MangaItem, stars: number) => {
+  const handleRate = async (manga: MangaItem, stars: number): Promise<RateMangaOutcome | null> => {
+    if (!authReady) {
+      showToast(
+        isArabic ? 'جاري التحقق من حسابك...' : 'Verifying your account...'
+      );
+      return null;
+    }
     if (!firebaseUser) {
       showToast(
         isArabic
@@ -672,17 +979,24 @@ export default function App() {
           : 'Sign in with Google to rate this manga.'
       );
       await handleSignIn();
-      return;
+      if (auth.currentUser) {
+        showToast(
+          isArabic
+            ? 'تم تسجيل الدخول! اضغط الآن على النجمة لحفظ تقييمك.'
+            : 'Signed in! Tap the star again to save your rating.'
+        );
+      }
+      return null;
     }
     if (userProfile?.status === 'banned') {
       showToast(
         isArabic ? 'حسابك محظور حالياً من التقييم.' : 'Your account is restricted from rating.'
       );
-      return;
+      return null;
     }
     if (!manga.allowRatings) {
       showToast(isArabic ? 'التقييم معطل لهذا العمل.' : 'Ratings are disabled for this series.');
-      return;
+      return null;
     }
     if (isSeedPreview) {
       showToast(
@@ -690,73 +1004,18 @@ export default function App() {
           ? 'هذه معاينة أولية؛ يجب تهيئة المكتبة من لوحة التحكم أولاً.'
           : 'Seed preview active; publish the initial catalog from the Owner Dashboard first.'
       );
-      return;
+      return null;
     }
 
-    const cleanStars = Math.min(5, Math.max(1, Math.trunc(stars)));
     const uid = firebaseUser.uid;
-    const ratingRef = doc(db, 'mangas', manga.id, 'ratings', uid);
-    const mangaRef = doc(db, 'mangas', manga.id);
-
     try {
-      const outcome = await runTransaction(db, async (tx) => {
-        const [mangaSnap, ratingSnap] = await Promise.all([tx.get(mangaRef), tx.get(ratingRef)]);
-        if (!mangaSnap.exists()) {
-          throw new Error('not-found');
-        }
-        const mData = mangaSnap.data() as Record<string, unknown>;
-        if (mData.allowRatings === false) {
-          throw new Error('ratings-disabled');
-        }
+      const outcome = await rateMangaTransaction(manga.id, stars, uid);
 
-        const currentSum =
-          typeof mData.ratingSum === 'number' && Number.isFinite(mData.ratingSum)
-            ? Math.max(0, Math.trunc(mData.ratingSum))
-            : 0;
-        const currentCount =
-          typeof mData.ratingCount === 'number' && Number.isFinite(mData.ratingCount)
-            ? Math.max(0, Math.trunc(mData.ratingCount))
-            : 0;
-
-        if (!ratingSnap.exists()) {
-          const nextSum = currentSum + cleanStars;
-          const nextCount = currentCount + 1;
-          tx.set(ratingRef, {
-            userId: uid,
-            mangaId: manga.id,
-            rating: cleanStars,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          tx.update(mangaRef, {
-            ratingSum: nextSum,
-            ratingCount: nextCount,
-          });
-          return { mode: 'created' as const, nextSum, nextCount };
-        }
-
-        const oldStarsRaw = (ratingSnap.data() as { rating?: unknown })?.rating;
-        const oldStars =
-          typeof oldStarsRaw === 'number' && Number.isFinite(oldStarsRaw)
-            ? Math.min(5, Math.max(1, Math.trunc(oldStarsRaw)))
-            : cleanStars;
-
-        if (oldStars === cleanStars) {
-          return { mode: 'unchanged' as const, nextSum: currentSum, nextCount: currentCount };
-        }
-
-        const nextSum = Math.max(0, currentSum - oldStars + cleanStars);
-        tx.update(ratingRef, {
-          rating: cleanStars,
-          updatedAt: serverTimestamp(),
-        });
-        tx.update(mangaRef, {
-          ratingSum: nextSum,
-        });
-        return { mode: 'updated' as const, nextSum, nextCount: currentCount };
-      });
-
-      setUserRatings((p) => ({ ...p, [manga.id]: cleanStars }));
+      setUserRatings((p) => ({ ...p, [manga.id]: outcome.newStars }));
+      realRatingsRef.current = {
+        ...realRatingsRef.current,
+        [manga.id]: { sum: outcome.nextSum, count: outcome.nextCount },
+      };
       setMangas((prev) =>
         prev.map((m) =>
           m.id === manga.id
@@ -764,30 +1023,36 @@ export default function App() {
             : m
         )
       );
+      setSelectedManga((prev) =>
+        prev && prev.id === manga.id
+          ? { ...prev, ratingSum: outcome.nextSum, ratingCount: outcome.nextCount }
+          : prev
+      );
 
       if (outcome.mode === 'created') {
         showToast(
           isArabic
-            ? `تم تسجيل تقييمك (${cleanStars} نجوم) بنجاح.`
-            : `Your ${cleanStars}-star rating has been saved.`
+            ? `تم تسجيل تقييمك (${outcome.newStars} نجوم) بنجاح.`
+            : `Your ${outcome.newStars}-star rating has been saved.`
         );
       } else if (outcome.mode === 'updated') {
         showToast(
           isArabic
-            ? `تم تحديث تقييمك إلى ${cleanStars} نجوم.`
-            : `Updated your rating to ${cleanStars} stars.`
+            ? `تم تحديث تقييمك إلى ${outcome.newStars} نجوم.`
+            : `Updated your rating to ${outcome.newStars} stars.`
         );
       } else {
         showToast(
           isArabic
-            ? `تقييمك الحالي هو ${cleanStars} نجوم.`
-            : `Your rating is ${cleanStars} stars.`
+            ? `تقييمك الحالي هو ${outcome.newStars} نجوم.`
+            : `Your rating is ${outcome.newStars} stars.`
         );
       }
+      return outcome;
     } catch (err) {
       if (err instanceof Error && err.message === 'ratings-disabled') {
         showToast(isArabic ? 'التقييم معطل لهذا العمل.' : 'Ratings are disabled for this series.');
-        return;
+        return null;
       }
       const readable = reportFirestoreError(
         err,
@@ -796,10 +1061,17 @@ export default function App() {
         lang
       );
       showToast(readable);
+      return null;
     }
   };
 
   const handleToggleBookmark = async (manga: MangaItem) => {
+    if (!authReady) {
+      showToast(
+        isArabic ? 'جاري التحقق من حسابك...' : 'Verifying your account...'
+      );
+      return;
+    }
     if (!firebaseUser || !userProfile) {
       showToast(
         isArabic
@@ -824,29 +1096,25 @@ export default function App() {
     }
 
     const uid = firebaseUser.uid;
-    const bmRef = doc(db, 'users', uid, 'bookmarks', manga.id);
     const alreadySaved = Boolean(bookmarkedIds[manga.id]);
 
     try {
-      if (alreadySaved) {
-        await deleteDoc(bmRef);
-        setBookmarkedIds((prev) => {
-          const next = { ...prev };
-          delete next[manga.id];
-          return next;
-        });
-        showToast(isArabic ? 'تمت الإزالة من المفضلة.' : 'Removed from bookmarks.');
-      } else {
-        await setDoc(bmRef, {
-          userId: uid,
-          mangaId: manga.id,
-          mangaTitle: clampText(manga.title, BLUEPRINT_LIMITS.titleMax),
-          coverUrl: manga.coverUrl,
-          createdAt: serverTimestamp(),
-        });
-        setBookmarkedIds((prev) => ({ ...prev, [manga.id]: true }));
-        showToast(isArabic ? 'تم الحفظ في المفضلة.' : 'Saved to bookmarks.');
-      }
+      const saved = await toggleBookmarkDoc(manga, alreadySaved, uid);
+      setBookmarkedIds((prev) => {
+        const next = { ...prev };
+        if (saved) next[manga.id] = true;
+        else delete next[manga.id];
+        return next;
+      });
+      showToast(
+        saved
+          ? isArabic
+            ? 'تم الحفظ في المفضلة.'
+            : 'Saved to bookmarks.'
+          : isArabic
+          ? 'تمت الإزالة من المفضلة.'
+          : 'Removed from bookmarks.'
+      );
     } catch (err) {
       const readable = reportFirestoreError(
         err,
@@ -912,40 +1180,35 @@ export default function App() {
     );
 
     const viewKey = `${manga.id}:${chapter.id}`;
-    if (
-      !isSeedPreview &&
-      firebaseUser?.emailVerified &&
-      userProfile?.status === 'active' &&
-      !viewedChaptersRef.current.has(viewKey)
-    ) {
+    if (!isSeedPreview && !viewedChaptersRef.current.has(viewKey)) {
       viewedChaptersRef.current.add(viewKey);
       try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'mangas', manga.id), { viewsCount: increment(1) });
-        batch.update(doc(db, 'mangas', manga.id, 'chapters', chapter.id), {
-          viewsCount: increment(1),
-        });
-        await batch.commit();
-
-        setMangas((prev) =>
-          prev.map((m) => (m.id === manga.id ? { ...m, viewsCount: m.viewsCount + 1 } : m))
-        );
-        setReadingState((prev) => {
-          if (!prev || prev.manga.id !== manga.id) return prev;
-          return {
-            ...prev,
-            manga: { ...prev.manga, viewsCount: prev.manga.viewsCount + 1 },
-            chapter:
-              prev.chapter.id === chapter.id
-                ? { ...prev.chapter, viewsCount: (prev.chapter.viewsCount || 0) + 1 }
-                : prev.chapter,
-            allChapters: prev.allChapters.map((c) =>
-              c.id === chapter.id ? { ...c, viewsCount: (c.viewsCount || 0) + 1 } : c
-            ),
-          };
-        });
-      } catch {
-        viewedChaptersRef.current.delete(viewKey);
+        const recorded = await recordChapterView(manga.id, chapter.id);
+        if (recorded) {
+          setMangas((prev) =>
+            prev.map((m) => (m.id === manga.id ? { ...m, viewsCount: m.viewsCount + 1 } : m))
+          );
+          setReadingState((prev) => {
+            if (!prev || prev.manga.id !== manga.id) return prev;
+            return {
+              ...prev,
+              manga: { ...prev.manga, viewsCount: prev.manga.viewsCount + 1 },
+              chapter:
+                prev.chapter.id === chapter.id
+                  ? { ...prev.chapter, viewsCount: (prev.chapter.viewsCount || 0) + 1 }
+                  : prev.chapter,
+              allChapters: prev.allChapters.map((c) =>
+                c.id === chapter.id ? { ...c, viewsCount: (c.viewsCount || 0) + 1 } : c
+              ),
+            };
+          });
+        } else {
+          viewedChaptersRef.current.delete(viewKey);
+        }
+      } catch (err) {
+        if (!isOfflineOrNetworkError(err)) {
+          viewedChaptersRef.current.delete(viewKey);
+        }
       }
     }
   };
@@ -957,24 +1220,9 @@ export default function App() {
       return;
     }
 
-    if (isSeedPreview) {
-      const chs = INITIAL_CHAPTERS.filter((c) => c.mangaId === manga.id).map((c) => ({ ...c }));
-      const target = chs.find((c) => c.id === entry.chapterId) || chs[0];
-      if (target) {
-        void handleOpenChapter(manga, target, chs);
-      } else {
-        setSelectedManga(manga);
-      }
-      return;
-    }
-
     try {
-      const snap = await getDocs(
-        query(collection(db, 'mangas', manga.id, 'chapters'), orderBy('number', 'asc'), limit(100))
-      );
-      const chs = snap.docs.map((d) =>
-        normalizeChapter(d.id, manga.id, d.data() as Record<string, unknown>)
-      );
+      const chs = await fetchMangaChapters(manga.id, 200, !isLowDataOrOffline());
+      handleChaptersCountSynced(manga.id, chs.length);
       const target = chs.find((c) => c.id === entry.chapterId) || chs[0];
       if (target) {
         void handleOpenChapter(manga, target, chs);
@@ -982,8 +1230,21 @@ export default function App() {
         setSelectedManga(manga);
       }
     } catch (err) {
-      const readable = reportFirestoreError(err, OperationType.LIST, `mangas/${manga.id}/chapters`);
+      const readable = reportFirestoreError(err, OperationType.LIST, `mangas/${manga.id}/chapters`, lang);
       showToast(readable);
+    }
+  };
+
+  const handleOpenLatestChapter = async (item: LatestChapterEntry) => {
+    const sourceManga = mangas.find((m) => m.id === item.mangaId);
+    if (!sourceManga) return;
+    try {
+      const chs = await fetchMangaChapters(sourceManga.id, 200, !isLowDataOrOffline());
+      handleChaptersCountSynced(sourceManga.id, chs.length);
+      const liveCh = chs.find((c) => c.id === item.chapter.id) || item.chapter;
+      void handleOpenChapter(sourceManga, liveCh, chs.length > 0 ? chs : [item.chapter]);
+    } catch {
+      void handleOpenChapter(sourceManga, item.chapter, [item.chapter]);
     }
   };
 
@@ -994,23 +1255,9 @@ export default function App() {
       return;
     }
 
-    if (isSeedPreview) {
-      const chs = INITIAL_CHAPTERS.filter((c) => c.mangaId === manga.id).map((c) => ({ ...c }));
-      if (chs.length > 0) {
-        void handleOpenChapter(manga, chs[0], chs);
-      } else {
-        setSelectedManga(manga);
-      }
-      return;
-    }
-
     try {
-      const snap = await getDocs(
-        query(collection(db, 'mangas', manga.id, 'chapters'), orderBy('number', 'asc'), limit(50))
-      );
-      const chs = snap.docs.map((d) =>
-        normalizeChapter(d.id, manga.id, d.data() as Record<string, unknown>)
-      );
+      const chs = await fetchMangaChapters(manga.id, 200, !isLowDataOrOffline());
+      handleChaptersCountSynced(manga.id, chs.length);
       if (chs.length > 0) {
         void handleOpenChapter(manga, chs[0], chs);
       } else {
@@ -1018,7 +1265,7 @@ export default function App() {
         setFocusComments(false);
       }
     } catch (err) {
-      const readable = reportFirestoreError(err, OperationType.LIST, `mangas/${manga.id}/chapters`);
+      const readable = reportFirestoreError(err, OperationType.LIST, `mangas/${manga.id}/chapters`, lang);
       showToast(readable);
     }
   };
@@ -1077,6 +1324,14 @@ export default function App() {
     [selectedManga, mangas]
   );
 
+  const liveReadingManga = useMemo(
+    () =>
+      readingState
+        ? mangas.find((m) => m.id === readingState.manga.id) || readingState.manga
+        : null,
+    [readingState, mangas]
+  );
+
   const continueReadingItems = useMemo(() => {
     return getSortedReadingHistory(readingHistory)
       .filter((entry) => mangas.some((m) => m.id === entry.mangaId))
@@ -1112,9 +1367,7 @@ export default function App() {
   const handleMarkNotificationRead = async (notifId: string) => {
     if (!firebaseUser) return;
     try {
-      await updateDoc(doc(db, 'users', firebaseUser.uid, 'notifications', notifId), {
-        read: true,
-      });
+      await markNotificationRead(firebaseUser.uid, notifId);
     } catch (err) {
       showToast(
         reportFirestoreError(
@@ -1129,16 +1382,10 @@ export default function App() {
 
   const handleMarkAllNotificationsRead = async () => {
     if (!firebaseUser) return;
-    const unread = notifications.filter((n) => !n.read);
-    if (unread.length === 0) return;
+    const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
+    if (unreadIds.length === 0) return;
     try {
-      const batch = writeBatch(db);
-      unread.forEach((n) => {
-        batch.update(doc(db, 'users', firebaseUser.uid, 'notifications', n.id), {
-          read: true,
-        });
-      });
-      await batch.commit();
+      await markAllNotificationsRead(firebaseUser.uid, unreadIds);
     } catch (err) {
       showToast(
         reportFirestoreError(
@@ -1154,7 +1401,7 @@ export default function App() {
   const handleDeleteNotification = async (notifId: string) => {
     if (!firebaseUser) return;
     try {
-      await deleteDoc(doc(db, 'users', firebaseUser.uid, 'notifications', notifId));
+      await deleteNotificationDoc(firebaseUser.uid, notifId);
     } catch (err) {
       showToast(
         reportFirestoreError(
@@ -1169,6 +1416,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#09090B] text-zinc-50 pb-20 md:pb-0">
+      <AppEntrySplash ready={mangas.length > 0 || !mangasLoading || authReady} />
       <Navbar
         activeTab={activeTab}
         onSelectTab={selectTabAndReset}
@@ -1182,6 +1430,7 @@ export default function App() {
       />
 
       <OfflineIndicator />
+      <AppUpdateManager deferAutoReload={Boolean(readingState) || activeTab === 'admin'} />
 
       {latestUnreadWarning && (
         <div className="bg-blue-950/70 border-b border-blue-500/50 px-4 py-2.5">
@@ -1239,7 +1488,7 @@ export default function App() {
       <div className="flex-1">
         {readingState ? (
           <ChapterReader
-            manga={readingState.manga}
+            manga={liveReadingManga || readingState.manga}
             chapter={readingState.chapter}
             allChapters={readingState.allChapters}
             initialPageIndex={
@@ -1248,14 +1497,14 @@ export default function App() {
                 : 0
             }
             onClose={() => {
-              setSelectedManga(readingState.manga);
+              setSelectedManga(liveReadingManga || readingState.manga);
               setReadingState(null);
             }}
             onSelectChapter={(ch) =>
-              handleOpenChapter(readingState.manga, ch, readingState.allChapters)
+              handleOpenChapter(liveReadingManga || readingState.manga, ch, readingState.allChapters)
             }
             onProgressChange={(ch, pageIdx, total, pct) =>
-              handleChapterProgress(readingState.manga, ch, pageIdx, total, pct)
+              handleChapterProgress(liveReadingManga || readingState.manga, ch, pageIdx, total, pct)
             }
           />
         ) : activeSelectedManga ? (
@@ -1266,6 +1515,7 @@ export default function App() {
             userReaction={userReactions[activeSelectedManga.id] || null}
             userRating={userRatings[activeSelectedManga.id] ?? null}
             isBookmarked={Boolean(bookmarkedIds[activeSelectedManga.id])}
+            adSettings={adSettings}
             buttonSettings={buttonSettings}
             focusCommentsInitially={focusComments}
             isSeedPreview={isSeedPreview}
@@ -1277,6 +1527,8 @@ export default function App() {
             onReadChapter={(ch, allCh) => handleOpenChapter(activeSelectedManga, ch, allCh)}
             onReact={handleReact}
             onRate={handleRate}
+            onRatingStatsSynced={handleRatingStatsSynced}
+            onChaptersCountSynced={handleChaptersCountSynced}
             onToggleBookmark={handleToggleBookmark}
             onSignInPrompt={handleSignIn}
           />
@@ -1307,7 +1559,7 @@ export default function App() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div className={catalogGridClass}>
               {topRatedMangas.map((m) => (
                 <MangaCard
                   key={m.id}
@@ -1460,7 +1712,7 @@ export default function App() {
                 <p className="text-sm text-zinc-400">{t.catalog.bookmarksEmpty}</p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+              <div className={catalogGridClass}>
                 {bookmarkedMangas.map((m) => (
                   <MangaCard
                     key={m.id}
@@ -1520,7 +1772,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleReadFirstChapter(featuredManga)}
-                        className="inline-flex items-center gap-2 px-6 py-3 min-h-[46px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 border border-blue-500 text-white text-sm font-bold shadow-sm shadow-blue-950/60 transition-all cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center gap-2 px-7 py-3.5 min-h-[48px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 active:scale-[0.98] border border-blue-500 text-white text-sm font-bold shadow-sm shadow-blue-950/60 transition-all cursor-pointer whitespace-nowrap"
                       >
                         <BookOpen className="w-4 h-4" />
                         <span>{heroReadLabel}</span>
@@ -1531,7 +1783,7 @@ export default function App() {
                           setSelectedManga(featuredManga);
                           setFocusComments(false);
                         }}
-                        className="inline-flex items-center gap-2 px-5 py-3 min-h-[46px] rounded-xl bg-[#07090F]/95 hover:bg-blue-950/70 border border-zinc-700 hover:border-blue-500/70 text-zinc-100 hover:text-white text-sm font-semibold transition-all cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center gap-2 px-6 py-3.5 min-h-[48px] rounded-xl bg-[#07090F]/95 hover:bg-blue-950/70 active:scale-[0.98] border border-zinc-700 hover:border-blue-500/70 text-zinc-100 hover:text-white text-sm font-semibold transition-all cursor-pointer whitespace-nowrap"
                       >
                         <span>{heroDetailsLabel}</span>
                       </button>
@@ -1539,7 +1791,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setActiveTab('admin')}
-                          className="inline-flex items-center gap-2 px-5 py-3 min-h-[46px] rounded-xl bg-[#07090F]/95 hover:bg-blue-950/70 border border-blue-500/60 text-blue-300 hover:text-white text-sm font-bold transition-all cursor-pointer whitespace-nowrap"
+                          className="inline-flex items-center gap-2 px-6 py-3.5 min-h-[48px] rounded-xl bg-[#07090F]/95 hover:bg-blue-950/70 active:scale-[0.98] border border-blue-500/60 text-blue-300 hover:text-white text-sm font-bold transition-all cursor-pointer whitespace-nowrap"
                         >
                           <ShieldCheck className="w-4 h-4" />
                           <span>
@@ -1553,6 +1805,82 @@ export default function App() {
                       )}
                     </div>
                   </div>
+                </div>
+              </section>
+            )}
+
+            {/* Latest Chapters Shelf (Automatically synced with Firebase) */}
+            {activeTab === 'home' && latestChapters.length > 0 && (
+              <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-blue-400 shrink-0" />
+                    <h2 className="font-display text-lg sm:text-xl font-extrabold text-white">
+                      {isArabic ? 'أحدث الفصول المضافة' : 'Latest Chapters'}
+                    </h2>
+                  </div>
+                  <span className="font-mono-num text-xs text-zinc-400">
+                    {latestChapters.length} {isArabic ? 'فصول' : 'chapters'}
+                  </span>
+                </div>
+
+                <div className={historyGridClass}>
+                  {latestChapters.map((item) => {
+                    const sourceManga = mangas.find((m) => m.id === item.mangaId);
+                    if (!sourceManga) return null;
+                    const localizedManga = localizeManga(sourceManga, lang);
+                    const localizedCh = localizeChapter(item.chapter, lang);
+                    return (
+                      <div
+                        key={`${item.mangaId}:${item.chapter.id}`}
+                        className="group bg-[#101218] border border-zinc-800 hover:border-blue-500/60 rounded-2xl p-3 flex items-center gap-3 transition-all"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenLatestChapter(item)}
+                          className="w-14 h-20 rounded-xl overflow-hidden bg-zinc-950 border border-zinc-800 shrink-0 cursor-pointer"
+                        >
+                          <SafeImage
+                            src={localizedManga.coverUrl}
+                            alt={localizedManga.title}
+                            fallbackTitle={localizedManga.title}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedManga(sourceManga);
+                                setFocusComments(false);
+                              }}
+                              className="font-display text-xs sm:text-sm font-bold text-white hover:text-blue-400 truncate text-start cursor-pointer"
+                            >
+                              {localizedManga.title}
+                            </button>
+                            <span className="px-1.5 py-0.5 rounded bg-blue-600 text-[10px] font-bold text-white shrink-0">
+                              {isArabic ? 'جديد' : 'New'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-zinc-300 truncate">
+                            <span className="font-mono-num font-bold text-blue-400">
+                              #{localizedCh.number}
+                            </span>{' '}
+                            <span>{localizedCh.title}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenLatestChapter(item)}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[32px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>{isArabic ? 'قراءة الفصل' : 'Read Chapter'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             )}
@@ -1582,7 +1910,7 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className={historyGridClass}>
                   {continueReadingItems.map((entry) => {
                     const sourceManga = mangas.find((m) => m.id === entry.mangaId);
                     const localized = sourceManga ? localizeManga(sourceManga, lang) : null;
@@ -1708,7 +2036,7 @@ export default function App() {
               </div>
 
               {mangasLoading ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                <div className={catalogGridClass}>
                   {[1, 2, 3, 4].map((i) => (
                     <div
                       key={i}
@@ -1717,12 +2045,31 @@ export default function App() {
                   ))}
                 </div>
               ) : filteredMangas.length === 0 ? (
-                <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-12 text-center space-y-2">
+                <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-12 text-center space-y-3">
                   <Sparkles className="w-7 h-7 text-zinc-500 mx-auto" />
-                  <p className="text-sm text-zinc-400">{t.catalog.noResults}</p>
+                  <p className="text-sm text-zinc-300">
+                    {catalogOfflineEmpty && mangas.length === 0
+                      ? isArabic
+                        ? 'تعذر تحميل الأعمال حالياً بسبب ضعف أو انقطاع الإنترنت.'
+                        : 'Could not load series due to weak or offline connection.'
+                      : t.catalog.noResults}
+                  </p>
+                  {(catalogOfflineEmpty || (mangas.length === 0 && !isSeedPreview)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMangasLoading(true);
+                        void fetchMangas();
+                      }}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>{isArabic ? 'إعادة المحاولة' : 'Retry'}</span>
+                    </button>
+                  )}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                <div className={catalogGridClass}>
                   {filteredMangas.map((m) => (
                     <MangaCard
                       key={m.id}

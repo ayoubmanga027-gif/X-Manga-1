@@ -20,9 +20,9 @@ export function MobileBottomNav({ activeTab, onSelectTab }: MobileBottomNavProps
   return (
     <nav
       aria-label={t.nav.menuSettings}
-      className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-16 pb-[env(safe-area-inset-bottom)] bg-[#0B1426]/95 backdrop-blur-md border-t border-blue-500/40 shadow-2xl"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-16 pb-[env(safe-area-inset-bottom)] bg-[#0B1426]/98 border-t border-blue-500/40 shadow-2xl"
     >
-      <div className="grid grid-cols-4 h-16 px-1.5 py-1.5 gap-1.5">
+      <div className="grid grid-cols-4 h-[68px] px-2 py-1.5 gap-2">
         {items.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -31,7 +31,7 @@ export function MobileBottomNav({ activeTab, onSelectTab }: MobileBottomNavProps
               key={item.id}
               type="button"
               onClick={() => onSelectTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl min-h-[44px] transition-colors cursor-pointer ${
+              className={`flex flex-col items-center justify-center gap-1 rounded-xl min-h-[48px] transition-[transform,background-color,color] duration-75 active:scale-[0.96] cursor-pointer ${
                 isActive
                   ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
                   : 'bg-blue-950/60 text-blue-300 hover:bg-blue-900/70 hover:text-white'

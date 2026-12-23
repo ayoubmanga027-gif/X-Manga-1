@@ -50,7 +50,7 @@ export function Navbar({
   }
 
   return (
-    <header className="sticky top-0 z-40 bg-[#09090B]/95 backdrop-blur-md border-b border-zinc-800/80">
+    <header className="sticky top-0 z-40 bg-[#09090B]/98 border-b border-zinc-800/80">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-6">
         {/* Zone 1: Brand Wordmark + Half-Layer Side Drawer Trigger */}
         <div className="flex items-center gap-2.5 shrink-0">
@@ -59,7 +59,7 @@ export function Navbar({
             onClick={onOpenSideDrawer}
             title={t.nav.menuSettings}
             aria-label={t.nav.menuSettings}
-            className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 min-h-[44px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 active:scale-[0.97] border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-[transform,background-color,border-color,color] duration-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
           >
             <SlidersHorizontal className="w-4 h-4 text-blue-400 shrink-0" />
             <span className="hidden sm:inline">{t.nav.menuSettings}</span>
@@ -102,7 +102,7 @@ export function Navbar({
             type="button"
             onClick={() => updatePreferences({ languagePref: lang === 'ar' ? 'en' : 'ar' })}
             title={lang === 'ar' ? 'Switch to English' : 'التبديل إلى العربية'}
-            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-xs font-bold text-zinc-100 hover:text-white transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[44px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 active:scale-[0.97] border border-zinc-800 hover:border-blue-500/70 text-xs font-bold text-zinc-100 hover:text-white transition-[transform,background-color,border-color,color] duration-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer"
           >
             <Globe className="w-3.5 h-3.5 text-blue-400 shrink-0" />
             <span className="font-mono-num">{lang === 'ar' ? 'EN' : 'AR'}</span>
@@ -116,7 +116,7 @@ export function Navbar({
                   onClick={onOpenNotifications}
                   title={lang === 'ar' ? 'الإشعارات والإنذارات' : 'Notifications & Warnings'}
                   aria-label={lang === 'ar' ? 'الإشعارات والإنذارات' : 'Notifications & Warnings'}
-                  className={`relative inline-flex items-center justify-center w-10 h-10 rounded-xl border transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 shrink-0 cursor-pointer ${
+                  className={`relative inline-flex items-center justify-center w-11 h-11 rounded-xl border transition-[transform,background-color,border-color,color] duration-75 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 shrink-0 cursor-pointer ${
                     unreadNotificationsCount > 0
                       ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white shadow-sm shadow-blue-950/60'
                       : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-100'
@@ -139,14 +139,14 @@ export function Navbar({
                 onClick={() => onSelectTab('account')}
                 disabled={authLoading}
                 title={`${t.nav.account} (${userProfile.displayName})`}
-                className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl border text-xs font-bold transition-[transform,background-color,border-color,color] duration-75 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'account'
                     ? 'bg-blue-600 border-blue-500 text-white shadow-sm shadow-blue-950/60'
                     : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-100'
                 }`}
               >
-                <User className={`w-3.5 h-3.5 shrink-0 ${activeTab === 'account' ? 'text-white' : 'text-blue-400'}`} />
-                <span className="max-w-[100px] truncate">{userProfile.displayName}</span>
+                <User className={`w-4 h-4 shrink-0 ${activeTab === 'account' ? 'text-white' : 'text-blue-400'}`} />
+                <span className="max-w-[110px] truncate">{userProfile.displayName}</span>
               </button>
             </>
           ) : (
@@ -154,7 +154,7 @@ export function Navbar({
               type="button"
               onClick={onSignIn}
               disabled={authLoading}
-              className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 border border-blue-500 text-white text-xs font-bold shadow-sm shadow-blue-950/50 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 active:scale-[0.97] border border-blue-500 text-white text-xs font-bold shadow-sm shadow-blue-950/50 transition-[transform,background-color,border-color,color] duration-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <GoogleIcon size="sm" />
               <span>{authLoading ? t.nav.signingIn : t.nav.signIn}</span>

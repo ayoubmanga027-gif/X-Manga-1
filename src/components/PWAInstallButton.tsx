@@ -16,7 +16,7 @@ export function PWAInstallButton({ compact = false, fullWidth = false }: PWAInst
   // Hide once already running as an installed app
   if (isInstalled) return null;
 
-  const baseClass = `inline-flex items-center justify-center gap-2 rounded-xl bg-[#07090F] hover:bg-blue-600 border border-blue-500/60 hover:border-blue-400 text-blue-200 hover:text-white font-bold transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer ${
+  const baseClass = `inline-flex items-center justify-center gap-2 rounded-xl bg-[#07090F] hover:bg-blue-600 border border-blue-500/60 hover:border-blue-400 text-blue-200 hover:text-white font-bold transition-[transform,background-color,border-color,color] duration-75 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 whitespace-nowrap cursor-pointer ${
     compact ? 'px-3 py-2 min-h-[40px] text-xs' : 'px-4 py-2.5 min-h-[42px] text-xs'
   } ${fullWidth ? 'w-full' : ''}`;
 

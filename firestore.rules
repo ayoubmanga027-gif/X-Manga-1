@@ -86,7 +86,7 @@ service cloud.firestore {
 
     function isSafeChunkDataUrl(url) {
       return isImageDataUrlPrefix(url) &&
-        url.size() <= 200000;
+        url.size() <= 780000;
     }
 
     function isSafePageUrl(url) {
@@ -100,7 +100,7 @@ service cloud.firestore {
         isSafeMediaUrl(url) ||
         (
           isImageDataUrlPrefix(url) &&
-          url.size() <= 60000
+          url.size() <= 780000
         )
       );
     }
@@ -131,6 +131,7 @@ service cloud.firestore {
       return isVerifiedUser() && (
         isRootAdminEmail() ||
         !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        !('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
       );
     }
@@ -286,7 +287,7 @@ service cloud.firestore {
         data.mangaId == mangaId &&
         isValidId(data.chapterId) &&
         data.chapterId == chapterId &&
-        data.index is int && data.index >= 0 && data.index <= 120 &&
+        data.index is int && data.index >= 0 && data.index <= 240 &&
         hasValidChunkItems(data.items) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
@@ -358,6 +359,9 @@ service cloud.firestore {
           'btn2Label', 'btn2Url',
           'btn3Label', 'btn3Url',
           'btn4Label', 'btn4Url',
+          'detailBannerEnabled', 'detailBannerScriptUrl',
+          'detailBannerKey', 'detailBannerContainerId',
+          'detailBannerWidth', 'detailBannerHeight',
           'updatedBy', 'updatedAt'
         ]) &&
         data.enabled is bool &&
@@ -370,6 +374,28 @@ service cloud.firestore {
         isOptionalSafeExternalUrl(data.btn3Url) &&
         data.btn4Label is string && data.btn4Label.size() >= 1 && data.btn4Label.size() <= 40 &&
         isOptionalSafeExternalUrl(data.btn4Url) &&
+        (!('detailBannerEnabled' in data) || data.detailBannerEnabled is bool) &&
+        (!('detailBannerScriptUrl' in data) || isOptionalSafeExternalUrl(data.detailBannerScriptUrl)) &&
+        (!('detailBannerKey' in data) || (
+          data.detailBannerKey is string &&
+          data.detailBannerKey.size() <= 80 &&
+          data.detailBannerKey.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        (!('detailBannerContainerId' in data) || (
+          data.detailBannerContainerId is string &&
+          data.detailBannerContainerId.size() <= 80 &&
+          data.detailBannerContainerId.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        (!('detailBannerWidth' in data) || (
+          data.detailBannerWidth is int &&
+          data.detailBannerWidth >= 0 &&
+          data.detailBannerWidth <= 1200
+        )) &&
+        (!('detailBannerHeight' in data) || (
+          data.detailBannerHeight is int &&
+          data.detailBannerHeight >= 0 &&
+          data.detailBannerHeight <= 600
+        )) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -546,80 +572,85 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isValidId(mangaId) &&
-        isVerifiedUser() &&
-        isValidManga(incoming(), mangaId) &&
-        incoming().id == existing().id &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().createdAt == existing().createdAt &&
+      allow update: if isValidId(mangaId) && (
+        // Public / Guest view increment +1
         (
-          // Tier 1A: Owner full edit & real counter synchronization
+          incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
+          existing().viewsCount is int &&
+          incoming().viewsCount is int &&
+          existing().viewsCount >= 0 &&
+          incoming().viewsCount == existing().viewsCount + 1
+        ) ||
+        (
+          isVerifiedUser() &&
+          isValidManga(incoming(), mangaId) &&
           (
-            isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
-              'workType', 'releaseYear', 'ageRating', 'tags', 'status',
-              'featured', 'allowComments', 'allowRatings',
-              'watermarkEnabled', 'watermarkText',
-              'chaptersCount', 'likesCount', 'commentsCount',
-              'ratingSum', 'ratingCount', 'viewsCount', 'updatedAt'
-            ]) &&
-            incoming().updatedAt == request.time
-          ) ||
-          // Tier 1B: Moderator catalog & chaptersCount management only
-          (
-            isModerator() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
-              'workType', 'releaseYear', 'ageRating', 'tags', 'status',
-              'featured', 'allowComments', 'allowRatings',
-              'watermarkEnabled', 'watermarkText',
-              'chaptersCount', 'updatedAt'
-            ]) &&
-            incoming().updatedAt == request.time
-          ) ||
-          // Tier 2A: Verified non-banned user atomic like +1
-          (
-            isNotBanned() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
-            incoming().likesCount == existing().likesCount + 1 &&
-            !exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
-            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
-          ) ||
-          // Tier 2B: Verified non-banned user atomic unlike -1
-          (
-            isNotBanned() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
-            incoming().likesCount == existing().likesCount - 1 &&
-            exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
-            !existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
-          ) ||
-          // Tier 2C: Verified non-banned user view increment +1
-          (
-            isNotBanned() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
-            incoming().viewsCount == existing().viewsCount + 1
-          ) ||
-          // Tier 2D: Verified non-banned user atomic first 5-star rating
-          (
-            isNotBanned() &&
-            existing().allowRatings == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount']) &&
-            incoming().ratingCount == existing().ratingCount + 1 &&
-            !exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
-            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
-            incoming().ratingSum == existing().ratingSum + getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
-          ) ||
-          // Tier 2E: Verified non-banned user atomic 5-star rating update
-          (
-            isNotBanned() &&
-            existing().allowRatings == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum']) &&
-            exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
-            existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
-            incoming().ratingSum - existing().ratingSum == getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating - get(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
+            // Tier 1A: Owner full edit, real counter sync & legacy schema repair
+            (
+              isAdmin() &&
+              incoming().id == mangaId &&
+              (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy || existing().createdBy == 'seed' || existing().createdBy == 'system') &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            ) ||
+            (
+              incoming().id == existing().id &&
+              incoming().createdBy == existing().createdBy &&
+              incoming().createdAt == existing().createdAt &&
+              (
+                // Tier 1B: Moderator catalog & chaptersCount management only
+                (
+                  isModerator() &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'title', 'author', 'studio', 'synopsis', 'coverUrl', 'genre',
+                    'workType', 'releaseYear', 'ageRating', 'tags', 'status',
+                    'featured', 'allowComments', 'allowRatings',
+                    'watermarkEnabled', 'watermarkText',
+                    'chaptersCount', 'updatedAt'
+                  ]) &&
+                  incoming().updatedAt == request.time
+                ) ||
+                // Tier 2A: Verified non-banned user atomic like +1
+                (
+                  isNotBanned() &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
+                  incoming().likesCount == existing().likesCount + 1 &&
+                  !exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
+                  existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
+                ) ||
+                // Tier 2B: Verified non-banned user atomic unlike -1
+                (
+                  isNotBanned() &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) &&
+                  incoming().likesCount == existing().likesCount - 1 &&
+                  exists(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid)) &&
+                  !existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/likes/$(request.auth.uid))
+                ) ||
+                // Tier 2D: Verified non-banned user atomic first 5-star rating (exact delta proof)
+                (
+                  isNotBanned() &&
+                  (!('allowRatings' in existing()) || existing().allowRatings == true) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount']) &&
+                  incoming().ratingCount == existing().ratingCount + 1 &&
+                  !exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+                  existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+                  incoming().ratingSum == existing().ratingSum + getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
+                ) ||
+                // Tier 2E: Verified non-banned user atomic 5-star rating update (exact delta proof)
+                (
+                  isNotBanned() &&
+                  (!('allowRatings' in existing()) || existing().allowRatings == true) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum']) &&
+                  incoming().ratingCount == existing().ratingCount &&
+                  exists(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+                  existsAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)) &&
+                  incoming().ratingSum == existing().ratingSum - get(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating + getAfter(/databases/$(database)/documents/mangas/$(mangaId)/ratings/$(request.auth.uid)).data.rating
+                )
+              )
+            )
           )
-        );
+        )
+      );
 
       allow delete: if isValidId(mangaId) && isCatalogManager();
 
@@ -636,25 +667,39 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
 
-        allow update: if isValidId(mangaId) && isValidId(chapterId) &&
-          isVerifiedUser() &&
-          isValidChapter(incoming(), mangaId, chapterId) &&
-          incoming().id == existing().id &&
-          incoming().mangaId == existing().mangaId &&
-          incoming().createdBy == existing().createdBy &&
-          incoming().createdAt == existing().createdAt &&
+        allow update: if isValidId(mangaId) && isValidId(chapterId) && (
+          // Public / Guest chapter view increment +1
           (
+            incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
+            existing().viewsCount is int &&
+            incoming().viewsCount is int &&
+            existing().viewsCount >= 0 &&
+            incoming().viewsCount == existing().viewsCount + 1
+          ) ||
+          (
+            isVerifiedUser() &&
+            isValidChapter(incoming(), mangaId, chapterId) &&
             (
-              isCatalogManager() &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['number', 'title', 'pages', 'updatedAt']) &&
-              incoming().updatedAt == request.time
-            ) ||
-            (
-              isNotBanned() &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount']) &&
-              incoming().viewsCount == existing().viewsCount + 1
+              (
+                isAdmin() &&
+                incoming().id == chapterId &&
+                incoming().mangaId == mangaId &&
+                (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy || existing().createdBy == 'seed' || existing().createdBy == 'system') &&
+                (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+                incoming().updatedAt == request.time
+              ) ||
+              (
+                isModerator() &&
+                incoming().id == existing().id &&
+                incoming().mangaId == existing().mangaId &&
+                incoming().createdBy == existing().createdBy &&
+                incoming().createdAt == existing().createdAt &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['number', 'title', 'pages', 'viewsCount', 'updatedAt']) &&
+                incoming().updatedAt == request.time
+              )
             )
-          );
+          )
+        );
 
         allow delete: if isValidId(mangaId) && isValidId(chapterId) && isCatalogManager();
 
@@ -707,21 +752,21 @@ service cloud.firestore {
 
         allow delete: if isValidId(mangaId) && isValidId(userId) && (
           (isNotBanned() && request.auth.uid == userId) ||
-          isAdmin()
+          isCatalogManager()
         );
       }
 
       // 5-Star Ratings subcollection
       match /ratings/{userId} {
         allow get: if isValidId(mangaId) && isValidId(userId);
-        allow list: if isValidId(mangaId) && isVerifiedUser() && (resource.data.userId == request.auth.uid || isAdmin());
+        allow list: if isValidId(mangaId);
 
         allow create: if isValidId(mangaId) && isValidId(userId) &&
           isNotBanned() &&
           request.auth.uid == userId &&
           isValidRating(incoming(), mangaId, userId) &&
           exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
-          get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true &&
+          (!('allowRatings' in get(/databases/$(database)/documents/mangas/$(mangaId)).data) || get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
 
@@ -729,14 +774,15 @@ service cloud.firestore {
           isNotBanned() &&
           request.auth.uid == userId &&
           isValidRating(incoming(), mangaId, userId) &&
-          get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true &&
+          exists(/databases/$(database)/documents/mangas/$(mangaId)) &&
+          (!('allowRatings' in get(/databases/$(database)/documents/mangas/$(mangaId)).data) || get(/databases/$(database)/documents/mangas/$(mangaId)).data.allowRatings == true) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'updatedAt']) &&
           incoming().userId == existing().userId &&
           incoming().mangaId == existing().mangaId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time;
 
-        allow delete: if isValidId(mangaId) && isValidId(userId) && isAdmin();
+        allow delete: if isValidId(mangaId) && isValidId(userId) && isCatalogManager();
       }
 
       // Comments subcollection

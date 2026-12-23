@@ -219,6 +219,9 @@ service cloud.firestore {
           'btn2Label', 'btn2Url',
           'btn3Label', 'btn3Url',
           'btn4Label', 'btn4Url',
+          'detailBannerEnabled', 'detailBannerScriptUrl',
+          'detailBannerKey', 'detailBannerContainerId',
+          'detailBannerWidth', 'detailBannerHeight',
           'updatedBy', 'updatedAt'
         ]) &&
         data.enabled is bool &&
@@ -231,6 +234,28 @@ service cloud.firestore {
         isOptionalSafeExternalUrl(data.btn3Url) &&
         data.btn4Label is string && data.btn4Label.size() >= 1 && data.btn4Label.size() <= 40 &&
         isOptionalSafeExternalUrl(data.btn4Url) &&
+        (!('detailBannerEnabled' in data) || data.detailBannerEnabled is bool) &&
+        (!('detailBannerScriptUrl' in data) || isOptionalSafeExternalUrl(data.detailBannerScriptUrl)) &&
+        (!('detailBannerKey' in data) || (
+          data.detailBannerKey is string &&
+          data.detailBannerKey.size() <= 80 &&
+          data.detailBannerKey.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        (!('detailBannerContainerId' in data) || (
+          data.detailBannerContainerId is string &&
+          data.detailBannerContainerId.size() <= 80 &&
+          data.detailBannerContainerId.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        (!('detailBannerWidth' in data) || (
+          data.detailBannerWidth is int &&
+          data.detailBannerWidth >= 0 &&
+          data.detailBannerWidth <= 1200
+        )) &&
+        (!('detailBannerHeight' in data) || (
+          data.detailBannerHeight is int &&
+          data.detailBannerHeight >= 0 &&
+          data.detailBannerHeight <= 600
+        )) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }

@@ -6,12 +6,10 @@ import {
   getCountFromServer,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   BarChart3,
@@ -22,7 +20,9 @@ import {
   Edit3,
   Flag,
   Flame,
+  HardDrive,
   Heart,
+  Image as ImageIcon,
   Layers,
   Link2,
   Loader2,
@@ -42,6 +42,7 @@ import {
   UploadCloud,
   UserCheck,
   Users,
+  Wifi,
   X,
   Zap,
 } from 'lucide-react';
@@ -50,11 +51,31 @@ import { localizeManga } from '../i18n/catalogTranslations';
 import { useI18n } from '../i18n/I18nContext';
 import { ChapterPagesScheduler, ScheduledPage } from './ChapterPagesScheduler';
 import {
+  buildCleanMangaDocument,
+  checkChapterHasStoredChunks,
   deleteChapterAndChunks,
-  deleteChapterChunksOnly,
+  deleteMangaDeep,
+  fetchAdminReports,
+  fetchAdminUsers,
+  fetchMangaChapters,
+  hasChunkedPages,
+  publishStarterCatalog,
+  repairAndSyncDatabase,
   resolveChapterPages,
   saveChapterWithChunks,
-} from '../utils/chapterChunks';
+  saveSettingsAds,
+  saveSettingsButtons,
+  toMillis,
+  updateMangaMetadata,
+} from '../services/database';
+import {
+  getPhotosPermissionBucket,
+  getSpecificPhotosCount,
+  isPhotosUploadAllowed,
+  PERMISSIONS_CHANGED_EVENT,
+  PermBucket,
+  setPhotosPermissionBucket,
+} from '../utils/appPermissions';
 import {
   getReadableStorageError,
   isLikelyImageFile,
@@ -63,11 +84,21 @@ import {
   validateImageFile,
 } from '../utils/storageUpload';
 import {
+  getCurrentNetworkHealth,
+  NetworkHealthSnapshot,
+  probeLiveNetworkHealth,
+  subscribeNetworkHealth,
+} from '../utils/networkHealth';
+import {
+  runSystemAccessDiagnostics,
+  SystemAccessDiagnostics,
+} from '../utils/systemDiagnostics';
+import { parseAdsterraSnippet } from '../utils/adsterraParser';
+import { AdsterraBannerSlot } from './AdsterraBannerSlot';
+import {
   BUNDLED_ARTWORK,
   BUNDLED_COVER_OPTIONS,
   DEFAULT_BUTTON_SETTINGS,
-  INITIAL_CHAPTERS,
-  INITIAL_MANGAS,
 } from '../data/seedCatalog';
 import {
   AdSettings,
@@ -85,21 +116,16 @@ import {
   UserProfile,
   WorkType,
 } from '../types';
-import {
-  normalizeChapter,
-  normalizeComment,
-  normalizeReport,
-  normalizeUserProfile,
-} from '../utils/normalize';
+import { normalizeComment } from '../utils/normalize';
 import {
   ADMIN_ROOT_EMAIL,
   BLUEPRINT_LIMITS,
   clampText,
   generateSafeId,
-  isOptionalSafeExternalUrl,
+  isFacebookUrl,
   isSafeChapterPageUrl,
   isSafeCoverUrl,
-  isSafeMediaUrl,
+  normalizeExternalUrl,
   parseTagsInput,
 } from '../utils/security';
 import { AdButtonsBar } from './AdButtonsBar';
@@ -166,12 +192,48 @@ export function AdminDashboard({
     !isExclusiveOwner && userProfile.role === 'moderator' && userProfile.status === 'active';
   const canAccessPanel = isExclusiveOwner || isActiveModerator;
 
-  const [section, setSection] = useState<AdminSection>(() =>
-    isExclusiveOwner ? 'analytics' : 'mangas'
-  );
+  const [section, setSection] = useState<AdminSection>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('xmanga_admin_section');
+      if (saved === 'mangas' || saved === 'analytics' || saved === 'reports' || saved === 'users' || saved === 'buttons' || saved === 'ads') {
+        return isExclusiveOwner || saved === 'mangas' || saved === 'users' ? saved : 'mangas';
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return isExclusiveOwner ? 'analytics' : 'mangas';
+  });
   const [statusNotice, setStatusNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+  const [ownerPhotosBucket, setOwnerPhotosBucket] = useState<PermBucket>(() => getPhotosPermissionBucket());
+  const ownerPhotosAllowed = ownerPhotosBucket !== 'not_allowed';
+  const [ownerSpecificCount, setOwnerSpecificCount] = useState<number>(() => getSpecificPhotosCount());
+  const [networkHealth, setNetworkHealth] = useState<NetworkHealthSnapshot>(() =>
+    getCurrentNetworkHealth()
+  );
+  const [probingNetwork, setProbingNetwork] = useState(false);
+
+  useEffect(() => {
+    const syncPerms = () => {
+      setOwnerPhotosBucket(getPhotosPermissionBucket());
+      setOwnerSpecificCount(getSpecificPhotosCount());
+    };
+    window.addEventListener(PERMISSIONS_CHANGED_EVENT, syncPerms);
+    const unsubNet = subscribeNetworkHealth(setNetworkHealth);
+    return () => {
+      window.removeEventListener(PERMISSIONS_CHANGED_EVENT, syncPerms);
+      unsubNet();
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem('xmanga_admin_section', section);
+    } catch {
+      // ignore storage access errors
+    }
+  }, [section]);
 
   useEffect(() => {
     if (!isExclusiveOwner && section !== 'mangas' && section !== 'users') {
@@ -184,6 +246,8 @@ export function AdminDashboard({
   const [totalChaptersReal, setTotalChaptersReal] = useState<number>(0);
   const [analyticsLoading, setAnalyticsLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<SystemAccessDiagnostics | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
 
   // Advanced Manga form state
   const [editingMangaId, setEditingMangaId] = useState<string | null>(null);
@@ -215,6 +279,7 @@ export function AdminDashboard({
   const [selectedMangaForChapters, setSelectedMangaForChapters] = useState<MangaItem | null>(null);
   const [chaptersList, setChaptersList] = useState<ChapterItem[]>([]);
   const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [missingChunkChapterIds, setMissingChunkChapterIds] = useState<Record<string, boolean>>({});
   const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
   const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
   const [chapterNumber, setChapterNumber] = useState('1');
@@ -224,12 +289,19 @@ export function AdminDashboard({
   const [uploadingChapterPages, setUploadingChapterPages] = useState(false);
   const [chapterFormError, setChapterFormError] = useState<string | null>(null);
   const [chapterFormSuccess, setChapterFormSuccess] = useState<string | null>(null);
-  const [chapterUploadProgress, setChapterUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  const [chapterUploadProgress, setChapterUploadProgress] = useState<{
+    done: number;
+    total: number;
+    network?: NetworkHealthSnapshot;
+    uploadedBytes?: number;
+    totalBytes?: number;
+  } | null>(null);
 
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
   const mangaFormRef = useRef<HTMLDivElement | null>(null);
   const publishedSeriesRef = useRef<HTMLDivElement | null>(null);
   const chapterManagerRef = useRef<HTMLDivElement | null>(null);
+  const restoredMangaIdRef = useRef<string | null>(null);
 
   // Users management state
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
@@ -248,6 +320,7 @@ export function AdminDashboard({
 
   // Ad settings form state
   const [adForm, setAdForm] = useState<AdSettings>(adSettings);
+  const [adSnippetPaste, setAdSnippetPaste] = useState('');
   const [savingAds, setSavingAds] = useState(false);
 
   // Reports & Real Activity state
@@ -303,6 +376,44 @@ export function AdminDashboard({
     };
   }, [mangas, isExclusiveOwner, lang]);
 
+  const handleRunDiagnostics = async (notify = false) => {
+    if (!isExclusiveOwner || diagnosticsLoading) return;
+    setDiagnosticsLoading(true);
+    try {
+      const result = await runSystemAccessDiagnostics(mangas);
+      setDiagnostics(result);
+      if (notify) {
+        showNotice(
+          result.firestore.reachable ? 'ok' : 'err',
+          result.firestore.reachable
+            ? tr(
+                `تم الفحص الحقيقي بنجاح — Firestore يعمل (${result.firestore.latencyMs ?? '--'}ms).`,
+                `Live diagnostics complete — Firestore reachable (${result.firestore.latencyMs ?? '--'}ms).`
+              )
+            : tr(
+                'تعذر الوصول المباشر إلى قاعدة البيانات حالياً. تحقق من الشبكة.',
+                'Could not reach Firestore directly right now. Check connection.'
+              )
+        );
+      }
+    } catch {
+      if (notify) {
+        showNotice(
+          'err',
+          tr('تعذر إتمام فحص قاعدة البيانات والتخزين.', 'Could not finish diagnostics check.')
+        );
+      }
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isExclusiveOwner || section !== 'analytics' || diagnostics) return;
+    void handleRunDiagnostics(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isExclusiveOwner, section]);
+
   // Load users when Users tab is opened
   useEffect(() => {
     if (!canAccessPanel || section !== 'users') return;
@@ -310,14 +421,9 @@ export function AdminDashboard({
     async function loadUsers() {
       setUsersLoading(true);
       try {
-        const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(80));
-        const snap = await getDocs(q);
+        const users = await fetchAdminUsers(120);
         if (active) {
-          setUsersList(
-            snap.docs.map((d) =>
-              normalizeUserProfile(d.id, d.data() as Record<string, unknown>)
-            )
-          );
+          setUsersList(users);
         }
       } catch (err) {
         const readable = reportFirestoreError(err, OperationType.LIST, 'users', lang);
@@ -337,12 +443,8 @@ export function AdminDashboard({
     setReportsLoading(true);
     setActivityLoading(true);
     try {
-      const rpSnap = await getDocs(
-        query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(80))
-      );
-      setReportsList(
-        rpSnap.docs.map((d) => normalizeReport(d.id, d.data() as Record<string, unknown>))
-      );
+      const reports = await fetchAdminReports(100);
+      setReportsList(reports);
     } catch (err) {
       showNotice('err', reportFirestoreError(err, OperationType.LIST, 'reports', lang));
     } finally {
@@ -363,9 +465,7 @@ export function AdminDashboard({
         targetMangas.map(async (m) => {
           const localizedTitle = localizeManga(m, lang).title;
           const [cmSnap, rtSnap, lkSnap] = await Promise.all([
-            getDocs(
-              query(collection(db, 'mangas', m.id, 'comments'), orderBy('createdAt', 'desc'), limit(15))
-            ),
+            getDocs(query(collection(db, 'mangas', m.id, 'comments'), limit(20))),
             getDocs(query(collection(db, 'mangas', m.id, 'ratings'), limit(25))),
             getDocs(query(collection(db, 'mangas', m.id, 'likes'), limit(25))),
           ]);
@@ -400,9 +500,21 @@ export function AdminDashboard({
         })
       );
 
-      setRealComments(chunks.flatMap((c) => c.comments));
-      setRealRatings(chunks.flatMap((c) => c.ratings));
-      setRealLikes(chunks.flatMap((c) => c.likes));
+      setRealComments(
+        chunks
+          .flatMap((c) => c.comments)
+          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt))
+      );
+      setRealRatings(
+        chunks
+          .flatMap((c) => c.ratings)
+          .sort((a, b) => toMillis(b.updatedAt || b.createdAt) - toMillis(a.updatedAt || a.createdAt))
+      );
+      setRealLikes(
+        chunks
+          .flatMap((c) => c.likes)
+          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt))
+      );
     } catch (err) {
       showNotice('err', reportFirestoreError(err, OperationType.LIST, 'mangas/activity', lang));
     } finally {
@@ -421,13 +533,9 @@ export function AdminDashboard({
     let active = true;
     async function loadPendingReportsBadge() {
       try {
-        const rpSnap = await getDocs(
-          query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(40))
-        );
+        const reports = await fetchAdminReports(40);
         if (active) {
-          setReportsList(
-            rpSnap.docs.map((d) => normalizeReport(d.id, d.data() as Record<string, unknown>))
-          );
+          setReportsList(reports);
         }
       } catch {
         // Silent badge pre-fetch
@@ -443,46 +551,10 @@ export function AdminDashboard({
     if (isSeedPreview || mangas.length === 0) return;
     setSyncingStats(true);
     try {
-      for (const m of mangas) {
-        const [rtSnap, lkCountSnap, cmCountSnap, chSnap] = await Promise.all([
-          getDocs(collection(db, 'mangas', m.id, 'ratings')),
-          getCountFromServer(collection(db, 'mangas', m.id, 'likes')),
-          getCountFromServer(collection(db, 'mangas', m.id, 'comments')),
-          getDocs(collection(db, 'mangas', m.id, 'chapters')),
-        ]);
-
-        let realRatingSum = 0;
-        let realRatingCount = 0;
-        rtSnap.docs.forEach((d) => {
-          const val = d.data()?.rating;
-          if (typeof val === 'number' && Number.isFinite(val) && val >= 1 && val <= 5) {
-            realRatingSum += Math.trunc(val);
-            realRatingCount += 1;
-          }
-        });
-
-        await updateDoc(doc(db, 'mangas', m.id), {
-          allowComments: false,
-          ratingSum: realRatingSum,
-          ratingCount: realRatingCount,
-          likesCount: lkCountSnap.data().count,
-          commentsCount: cmCountSnap.data().count,
-          chaptersCount: chSnap.size,
-          ...(resetFakeViews ? { viewsCount: 0 } : {}),
-          updatedAt: serverTimestamp(),
-        });
-
-        if (resetFakeViews && !chSnap.empty) {
-          const chBatch = writeBatch(db);
-          chSnap.docs.forEach((chDoc) => {
-            chBatch.update(chDoc.ref, {
-              viewsCount: 0,
-              updatedAt: serverTimestamp(),
-            });
-          });
-          await chBatch.commit();
-        }
-      }
+      const summary = await repairAndSyncDatabase({
+        resetViews: resetFakeViews,
+        fallbackUid: userProfile.uid,
+      });
 
       setConfirmResetViews(false);
       await onRefreshMangas();
@@ -490,12 +562,12 @@ export function AdminDashboard({
         'ok',
         resetFakeViews
           ? tr(
-              'تم تصفير المشاهدات الوهمية السابقة ومزامنة التقييمات والتفاعلات الحقيقية بنجاح.',
-              'Previous inflated views were reset and real ratings & reactions synced successfully.'
+              `تم تنظيم وإصلاح قاعدة البيانات وتصفير المشاهدات السابقة (${summary.mangasRepaired} عمل، ${summary.chaptersRepaired} فصل، ${summary.ratingsSynced} تقييم).`,
+              `Database organized & views reset (${summary.mangasRepaired} series, ${summary.chaptersRepaired} chapters, ${summary.ratingsSynced} ratings).`
             )
           : tr(
-              'تمت مزامنة التقييمات والتفاعلات الحقيقية من قاعدة البيانات بنجاح.',
-              'Real ratings and reactions synced from Firestore successfully.'
+              `تم تنظيم وإصلاح قاعدة البيانات ومزامنة الإحصائيات الحقيقية (${summary.mangasRepaired} عمل، ${summary.chaptersRepaired} فصل، ${summary.ratingsSynced} تقييم).`,
+              `Database organized & synced (${summary.mangasRepaired} series, ${summary.chaptersRepaired} chapters, ${summary.ratingsSynced} ratings).`
             )
       );
     } catch (err) {
@@ -640,32 +712,13 @@ export function AdminDashboard({
   const handleSeedInitialCatalog = async () => {
     setSeeding(true);
     try {
-      const batch = writeBatch(db);
-      for (const m of INITIAL_MANGAS) {
-        const mangaRef = doc(db, 'mangas', m.id);
-        batch.set(mangaRef, {
-          ...m,
-          createdBy: userProfile.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      for (const c of INITIAL_CHAPTERS) {
-        const chRef = doc(db, 'mangas', c.mangaId, 'chapters', c.id);
-        batch.set(chRef, {
-          ...c,
-          createdBy: userProfile.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
+      const result = await publishStarterCatalog(userProfile.uid);
       await onRefreshMangas();
       showNotice(
         'ok',
         tr(
-          'تم نشر المكتبة الأولية والفصول في قاعدة بيانات Firebase بنجاح.',
-          'Starter library and chapters published to Firebase successfully.'
+          `تم نشر وتنظيم المكتبة الأولية في Firebase بنجاح (${result.mangasCreated} عمل جديد، ${result.chaptersCreated} فصل جديد).`,
+          `Starter library organized & published to Firebase (${result.mangasCreated} new series, ${result.chaptersCreated} new chapters).`
         )
       );
     } catch (err) {
@@ -811,8 +864,9 @@ export function AdminDashboard({
     const cleanTitle = clampText(title, BLUEPRINT_LIMITS.titleMax);
     const cleanAuthor = clampText(author, BLUEPRINT_LIMITS.authorMax);
     const cleanStudio = clampText(studio, BLUEPRINT_LIMITS.studioMax);
-    const cleanGenre = clampText(genre, BLUEPRINT_LIMITS.genreMax);
+    const cleanGenre = clampText(genre, BLUEPRINT_LIMITS.genreMax) || 'أكشن';
     const cleanSynopsis = clampText(synopsis, BLUEPRINT_LIMITS.synopsisMax);
+    const cleanWatermarkText = clampText(watermarkText, 40) || 'X-Manga';
     const cleanCover = coverUrl.trim();
     const parsedYear = Math.trunc(Number(releaseYear));
     const parsedTags = parseTagsInput(tagsText);
@@ -845,8 +899,7 @@ export function AdminDashboard({
     setSavingManga(true);
     try {
       if (editingMangaId && !isSeedPreview) {
-        const ref = doc(db, 'mangas', editingMangaId);
-        await updateDoc(ref, {
+        await updateMangaMetadata(editingMangaId, {
           title: cleanTitle,
           author: cleanAuthor,
           studio: cleanStudio,
@@ -857,13 +910,11 @@ export function AdminDashboard({
           tags: parsedTags,
           status,
           featured,
-          allowComments: false,
           allowRatings,
           watermarkEnabled,
-          watermarkText: clampText(watermarkText, 40) || 'X-Manga',
+          watermarkText: cleanWatermarkText,
           coverUrl: cleanCover,
           synopsis: cleanSynopsis,
-          updatedAt: serverTimestamp(),
         });
         showNotice(
           'ok',
@@ -872,7 +923,15 @@ export function AdminDashboard({
       } else {
         const mangaId = editingMangaId || generateSafeId('mg');
         const ref = doc(db, 'mangas', mangaId);
-        const newPayload: MangaItem = {
+        const actorUid = auth.currentUser?.uid || userProfile.uid;
+        if (!actorUid) {
+          showNotice(
+            'err',
+            tr('يرجى تسجيل الدخول بحساب المالك أولاً.', 'Please sign in with the owner account first.')
+          );
+          return;
+        }
+        const newPayload = buildCleanMangaDocument({
           id: mangaId,
           title: cleanTitle,
           author: cleanAuthor,
@@ -884,10 +943,9 @@ export function AdminDashboard({
           tags: parsedTags,
           status,
           featured,
-          allowComments: false,
           allowRatings,
           watermarkEnabled,
-          watermarkText: clampText(watermarkText, 40) || 'X-Manga',
+          watermarkText: cleanWatermarkText,
           coverUrl: cleanCover,
           synopsis: cleanSynopsis,
           viewsCount: 0,
@@ -896,8 +954,8 @@ export function AdminDashboard({
           chaptersCount: 0,
           ratingSum: 0,
           ratingCount: 0,
-          createdBy: userProfile.uid,
-        };
+          createdBy: actorUid,
+        });
         await setDoc(ref, {
           ...newPayload,
           createdAt: serverTimestamp(),
@@ -923,6 +981,15 @@ export function AdminDashboard({
 
   const handleUploadCoverFile = async (file: File) => {
     setCoverUploadError(null);
+    if (!isPhotosUploadAllowed()) {
+      setCoverUploadError(
+        tr(
+          'إذن السماح بالصور متوقف؛ فعّل السماح بالصور في لوحة التحكم أولاً.',
+          'Photos permission is disabled; enable Allow Photos in the Owner panel first.'
+        )
+      );
+      return;
+    }
     const validationMsg = validateImageFile(file, isArabic);
     if (validationMsg) {
       setCoverUploadError(validationMsg);
@@ -939,8 +1006,8 @@ export function AdminDashboard({
       showNotice(
         'ok',
         result.usedLocalFallback
-          ? tr('تم تجهيز وضغط صورة الغلاف من جهازك بنجاح.', 'Cover image optimized and attached from your device.')
-          : tr('تم رفع صورة الغلاف بنجاح.', 'Cover image uploaded successfully.')
+          ? tr('تم إرفاق صورة الغلاف بنجاح.', 'Cover image attached successfully.')
+          : tr('تم رفع صورة الغلاف بنجاح إلى التخزين السحابي.', 'Cover image uploaded to cloud storage.')
       );
     } catch (err) {
       setCoverUploadError(getReadableStorageError(err, isArabic));
@@ -957,28 +1024,11 @@ export function AdminDashboard({
     e.target.value = '';
   };
 
-  const deleteSubcollectionDocs = async (mangaId: string, subcol: string) => {
-    const subRef = collection(db, 'mangas', mangaId, subcol);
-    const snap = await getDocs(query(subRef, limit(250)));
-    if (snap.empty) return;
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-  };
-
   const handleDeleteManga = async (mangaId: string) => {
     if (isSeedPreview) return;
     setDeletingMangaId(mangaId);
     try {
-      const chSnap = await getDocs(query(collection(db, 'mangas', mangaId, 'chapters'), limit(250)));
-      await Promise.all(chSnap.docs.map((d) => deleteChapterChunksOnly(mangaId, d.id)));
-      await Promise.all([
-        deleteSubcollectionDocs(mangaId, 'chapters'),
-        deleteSubcollectionDocs(mangaId, 'comments'),
-        deleteSubcollectionDocs(mangaId, 'likes'),
-        deleteSubcollectionDocs(mangaId, 'ratings'),
-      ]);
-      await deleteDoc(doc(db, 'mangas', mangaId));
+      await deleteMangaDeep(mangaId);
       if (selectedMangaForChapters?.id === mangaId) {
         setSelectedMangaForChapters(null);
       }
@@ -998,8 +1048,39 @@ export function AdminDashboard({
     }
   };
 
+  useEffect(() => {
+    if (section !== 'mangas' || selectedMangaForChapters || mangas.length === 0) return;
+    try {
+      const savedMangaId = window.sessionStorage.getItem('xmanga_admin_chapter_manga_id');
+      if (!savedMangaId || restoredMangaIdRef.current === savedMangaId) return;
+      const found = mangas.find((item) => item.id === savedMangaId);
+      if (found) {
+        restoredMangaIdRef.current = savedMangaId;
+        void openChapterManager(found);
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, mangas, selectedMangaForChapters]);
+
+  useEffect(() => {
+    try {
+      if (selectedMangaForChapters) {
+        window.sessionStorage.setItem('xmanga_admin_chapter_manga_id', selectedMangaForChapters.id);
+      }
+    } catch {
+      // ignore storage access errors
+    }
+  }, [selectedMangaForChapters]);
+
   const openChapterManager = async (m: MangaItem) => {
     setSelectedMangaForChapters(m);
+    try {
+      window.sessionStorage.setItem('xmanga_admin_chapter_manga_id', m.id);
+    } catch {
+      // ignore
+    }
     setEditingChapterId(null);
     setConfirmDeleteChapterId(null);
     setChapterNumber(String((m.chaptersCount || 0) + 1));
@@ -1018,18 +1099,28 @@ export function AdminDashboard({
     }
 
     setChaptersLoading(true);
+    setMissingChunkChapterIds({});
+    void probeLiveNetworkHealth();
     try {
-      const q = query(
-        collection(db, 'mangas', m.id, 'chapters'),
-        orderBy('number', 'asc'),
-        limit(100)
-      );
-      const snap = await getDocs(q);
-      setChaptersList(
-        snap.docs.map((d) =>
-          normalizeChapter(d.id, m.id, d.data() as Record<string, unknown>)
-        )
-      );
+      const list = await fetchMangaChapters(m.id, 200, true);
+      setChaptersList(list);
+      const recentChunked = list.filter((ch) => hasChunkedPages(ch.pages)).slice(-8);
+      void (async () => {
+        const missing: Record<string, boolean> = {};
+        for (let i = 0; i < recentChunked.length; i += 2) {
+          const pair = recentChunked.slice(i, i + 2);
+          const results = await Promise.all(
+            pair.map(async (ch) => ({
+              id: ch.id,
+              ok: await checkChapterHasStoredChunks(m.id, ch.id, ch.pages),
+            }))
+          );
+          results.forEach((r) => {
+            if (!r.ok) missing[r.id] = true;
+          });
+        }
+        setMissingChunkChapterIds(missing);
+      })().catch(() => {});
     } catch (err) {
       showNotice(
         'err',
@@ -1074,8 +1165,8 @@ export function AdminDashboard({
 
     if (uploadingChapterPages) {
       const msg = tr(
-        'انتظر لحظة حتى يكتمل تجهيز وضغط جميع الصور ثم أعد المحاولة.',
-        'Please wait until all images finish optimizing before publishing.'
+        'انتظر لحظة حتى يكتمل رفع الصفحات ثم أعد المحاولة.',
+        'Please wait until the current page operation completes.'
       );
       setChapterFormError(msg);
       return;
@@ -1083,7 +1174,11 @@ export function AdminDashboard({
 
     const rawNumText = chapterNumber.trim();
     const num = rawNumText === '' ? NaN : Number(rawNumText);
-    const rawLines = scheduledPages.map((p) => p.url.trim()).filter(Boolean);
+    const activeEntries = scheduledPages.filter(
+      (p) => p.file instanceof File || p.url.trim().length > 0
+    );
+    const rawLines = activeEntries.map((p) => (p.file instanceof File ? '' : p.url.trim()));
+    const pageFiles = activeEntries.map((p) => (p.file instanceof File ? p.file : null));
 
     if (!Number.isFinite(num) || num < 0 || num > 99999) {
       const msg = tr('رقم الفصل غير صالح (أدخل رقماً مثل 1 أو 2).', 'Invalid chapter number.');
@@ -1095,20 +1190,23 @@ export function AdminDashboard({
     const fallbackTitle = tr(`الفصل ${num}`, `Chapter ${num}`);
     const cleanTitle = clampText(chapterTitle, BLUEPRINT_LIMITS.titleMax) || fallbackTitle;
 
-    if (rawLines.length === 0 || rawLines.length > BLUEPRINT_LIMITS.pagesMax) {
+    if (activeEntries.length === 0 || activeEntries.length > BLUEPRINT_LIMITS.pagesMax) {
       const msg = tr(
-        `يرجى رفع صورة واحدة على الأقل (الحد الأقصى ${BLUEPRINT_LIMITS.pagesMax} صفحة للفصل).`,
-        `Please upload between 1 and ${BLUEPRINT_LIMITS.pagesMax} pages.`
+        `يرجى اختيار صورة واحدة على الأقل (الحد الأقصى ${BLUEPRINT_LIMITS.pagesMax} صفحة للفصل).`,
+        `Please select between 1 and ${BLUEPRINT_LIMITS.pagesMax} pages.`
       );
       setChapterFormError(msg);
       showNotice('err', msg);
       return;
     }
-    const invalidPage = rawLines.find((u) => !isSafeChapterPageUrl(u));
+
+    const invalidPage = activeEntries.find(
+      (p) => !(p.file instanceof File) && !isSafeChapterPageUrl(p.url.trim())
+    );
     if (invalidPage) {
       const msg = tr(
-        'إحدى الصور غير صالحة أو حجمها أكبر من الحد المسموح؛ أزلها وأعد رفعها من الجهاز.',
-        'One of the page URLs is invalid or exceeds allowed size.'
+        'إحدى روابط الصور غير صالحة أو يتجاوز حجمها الحد المسموح؛ أزلها وأعد اختيار الصورة من الجهاز.',
+        'One of the page URLs is invalid or exceeds the allowed size; remove and re-select the image.'
       );
       setChapterFormError(msg);
       showNotice('err', msg);
@@ -1139,8 +1237,12 @@ export function AdminDashboard({
           number: num,
           title: cleanTitle,
           rawPages: rawLines,
+          pageFiles,
           uid: actorUid,
-          onProgress: (done, total) => setChapterUploadProgress({ done, total }),
+          onProgress: (done, total, net, uploadedBytes, totalBytes) => {
+            setChapterUploadProgress({ done, total, network: net, uploadedBytes, totalBytes });
+            if (net) setNetworkHealth(net);
+          },
         });
       } else {
         const chId = generateSafeId('ch');
@@ -1151,17 +1253,22 @@ export function AdminDashboard({
           number: num,
           title: cleanTitle,
           rawPages: rawLines,
+          pageFiles,
           uid: actorUid,
-          onProgress: (done, total) => setChapterUploadProgress({ done, total }),
+          onProgress: (done, total, net, uploadedBytes, totalBytes) => {
+            setChapterUploadProgress({ done, total, network: net, uploadedBytes, totalBytes });
+            if (net) setNetworkHealth(net);
+          },
         });
-        try {
-          const exactCount = await syncExactChaptersCount(mangaId);
-          setSelectedMangaForChapters((prev) =>
-            prev && prev.id === mangaId ? { ...prev, chaptersCount: exactCount } : prev
-          );
-        } catch {
-          // Chapter itself is already safely published; counter refresh is best-effort
-        }
+      }
+
+      try {
+        const exactCount = await syncExactChaptersCount(mangaId);
+        setSelectedMangaForChapters((prev) =>
+          prev && prev.id === mangaId ? { ...prev, chaptersCount: exactCount } : prev
+        );
+      } catch {
+        // Chapter itself is already safely published; counter refresh is best-effort
       }
 
       setEditingChapterId(null);
@@ -1361,30 +1468,28 @@ export function AdminDashboard({
 
   const handleSaveButtonSettings = async (e: FormEvent) => {
     e.preventDefault();
-    const payload: ButtonSettings = {
-      showLikeBtn: btnForm.showLikeBtn,
-      likeBtnLabel: clampText(btnForm.likeBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'أعجبني',
-      showCommentBtn: btnForm.showCommentBtn,
-      commentBtnLabel: clampText(btnForm.commentBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'تعليق',
-      showBookmarkBtn: btnForm.showBookmarkBtn,
-      bookmarkBtnLabel: clampText(btnForm.bookmarkBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'حفظ',
-      showReadShareBtn: btnForm.showReadShareBtn,
-      readBtnLabel: clampText(btnForm.readBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'قراءة',
-      shareBtnLabel: clampText(btnForm.shareBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'مشاركة',
-      heroReadBtnLabel:
-        clampText(btnForm.heroReadBtnLabel, BLUEPRINT_LIMITS.heroBtnLabelMax) || 'ابدأ القراءة الآن',
-      heroDetailsBtnLabel:
-        clampText(btnForm.heroDetailsBtnLabel, BLUEPRINT_LIMITS.heroBtnLabelMax) || 'عرض التفاصيل',
-      showRatings: btnForm.showRatings,
-      updatedBy: userProfile.uid,
-    };
-
+    const { updatedBy: _u, updatedAt: _t, ...rest } = btnForm;
     setSavingButtons(true);
     try {
-      await setDoc(doc(db, 'settings', 'buttons'), {
-        ...payload,
-        updatedAt: serverTimestamp(),
-      });
+      const payload = await saveSettingsButtons(
+        {
+          showLikeBtn: rest.showLikeBtn,
+          likeBtnLabel: clampText(rest.likeBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'أعجبني',
+          showCommentBtn: rest.showCommentBtn,
+          commentBtnLabel: clampText(rest.commentBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'تعليق',
+          showBookmarkBtn: rest.showBookmarkBtn,
+          bookmarkBtnLabel: clampText(rest.bookmarkBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'حفظ',
+          showReadShareBtn: rest.showReadShareBtn,
+          readBtnLabel: clampText(rest.readBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'قراءة',
+          shareBtnLabel: clampText(rest.shareBtnLabel, BLUEPRINT_LIMITS.btnLabelMax) || 'مشاركة',
+          heroReadBtnLabel:
+            clampText(rest.heroReadBtnLabel, BLUEPRINT_LIMITS.heroBtnLabelMax) || 'ابدأ القراءة الآن',
+          heroDetailsBtnLabel:
+            clampText(rest.heroDetailsBtnLabel, BLUEPRINT_LIMITS.heroBtnLabelMax) || 'عرض التفاصيل',
+          showRatings: rest.showRatings,
+        },
+        userProfile.uid
+      );
       onButtonSettingsSaved(payload);
       showNotice(
         'ok',
@@ -1402,60 +1507,122 @@ export function AdminDashboard({
 
   const handleSaveAdSettings = async (e: FormEvent) => {
     e.preventDefault();
-
-    const urlsToCheck = [
-      adForm.primaryAdUrl,
-      adForm.btn1Url,
-      adForm.btn2Url,
-      adForm.btn3Url,
-      adForm.btn4Url,
-    ];
-    for (const u of urlsToCheck) {
-      if (!isOptionalSafeExternalUrl(u)) {
-        showNotice(
-          'err',
-          tr(
-            'جميع روابط الإعلانات يجب أن تكون روابط آمنة تبدأ بـ https:// أو http://',
-            'All ad URLs must safely start with https:// or http://'
-          )
-        );
-        return;
-      }
-    }
-
-    const payload: AdSettings = {
-      enabled: adForm.enabled,
-      primaryAdUrl: adForm.primaryAdUrl.trim(),
-      btn1Label: clampText(adForm.btn1Label, BLUEPRINT_LIMITS.adLabelMax) || 'الزر الأول',
-      btn1Url: adForm.btn1Url.trim(),
-      btn2Label: clampText(adForm.btn2Label, BLUEPRINT_LIMITS.adLabelMax) || 'الزر الثاني',
-      btn2Url: adForm.btn2Url.trim(),
-      btn3Label: clampText(adForm.btn3Label, BLUEPRINT_LIMITS.adLabelMax) || 'الزر الثالث',
-      btn3Url: adForm.btn3Url.trim(),
-      btn4Label: clampText(adForm.btn4Label, BLUEPRINT_LIMITS.adLabelMax) || 'الزر الرابع',
-      btn4Url: adForm.btn4Url.trim(),
-      updatedBy: userProfile.uid,
-    };
-
     setSavingAds(true);
     try {
-      await setDoc(doc(db, 'settings', 'ads'), {
-        ...payload,
-        updatedAt: serverTimestamp(),
-      });
+      const normalizedPrimary = normalizeExternalUrl(adForm.primaryAdUrl);
+      const normalizedBtn1 = normalizeExternalUrl(adForm.btn1Url);
+      const normalizedBtn2 = normalizeExternalUrl(adForm.btn2Url);
+      const normalizedBtn3 = normalizeExternalUrl(adForm.btn3Url);
+      const normalizedBtn4 = normalizeExternalUrl(adForm.btn4Url);
+      const normalizedBannerScript = normalizeExternalUrl(adForm.detailBannerScriptUrl);
+      const payload = await saveSettingsAds(
+        {
+          enabled: adForm.enabled,
+          primaryAdUrl: normalizedPrimary,
+          btn1Label: adForm.btn1Label,
+          btn1Url: normalizedBtn1,
+          btn2Label: adForm.btn2Label,
+          btn2Url: normalizedBtn2,
+          btn3Label: adForm.btn3Label,
+          btn3Url: normalizedBtn3,
+          btn4Label: adForm.btn4Label,
+          btn4Url: normalizedBtn4,
+          detailBannerEnabled: adForm.detailBannerEnabled,
+          detailBannerScriptUrl: normalizedBannerScript,
+          detailBannerKey: adForm.detailBannerKey,
+          detailBannerContainerId: adForm.detailBannerContainerId,
+          detailBannerWidth: Number(adForm.detailBannerWidth) || 0,
+          detailBannerHeight: Number(adForm.detailBannerHeight) || 0,
+        },
+        userProfile.uid
+      );
+      setAdForm((prev) => ({
+        ...prev,
+        primaryAdUrl: payload.primaryAdUrl,
+        btn1Url: payload.btn1Url,
+        btn2Url: payload.btn2Url,
+        btn3Url: payload.btn3Url,
+        btn4Url: payload.btn4Url,
+        detailBannerEnabled: payload.detailBannerEnabled,
+        detailBannerScriptUrl: payload.detailBannerScriptUrl,
+        detailBannerKey: payload.detailBannerKey,
+        detailBannerContainerId: payload.detailBannerContainerId,
+        detailBannerWidth: payload.detailBannerWidth,
+        detailBannerHeight: payload.detailBannerHeight,
+      }));
       onAdSettingsSaved(payload);
       showNotice(
         'ok',
         tr(
-          'تم حفظ رابط الإعلان والأزرار الأربعة السفلية في Firebase بنجاح.',
-          'Ad link and 4 bottom buttons saved to Firebase successfully.'
+          'تم حفظ روابط الإعلان وبانر Adsterra فوق التقييمات والأزرار الأربعة بنجاح.',
+          'Ad links, Adsterra banner above ratings, and 4 bottom buttons saved successfully.'
         )
       );
     } catch (err) {
-      showNotice('err', reportFirestoreError(err, OperationType.WRITE, 'settings/ads', lang));
+      if (err instanceof Error && err.message === 'invalid-url') {
+        showNotice(
+          'err',
+          tr(
+            'أدخل رابطاً صالحاً يبدأ بـ https:// (تحقق من رابط السكربت أو الروابط المخصصة).',
+            'Enter valid https:// URLs (check your Adsterra script URL or sponsor links).'
+          )
+        );
+      } else {
+        showNotice('err', reportFirestoreError(err, OperationType.WRITE, 'settings/ads', lang));
+      }
     } finally {
       setSavingAds(false);
     }
+  };
+
+  const handleParseAdsterraCode = (rawText: string) => {
+    setAdSnippetPaste(rawText);
+    const parsed = parseAdsterraSnippet(rawText);
+    if (!parsed.ok) {
+      if (rawText.trim().length > 12) {
+        showNotice(
+          'err',
+          tr(
+            'تعذر العثور على رابط سكربت Adsterra صالح داخل النص. تأكد من نسخ الكود الكامل.',
+            'Could not find a valid Adsterra script URL in the pasted snippet.'
+          )
+        );
+      }
+      return;
+    }
+    setAdForm((prev) => ({
+      ...prev,
+      detailBannerEnabled: true,
+      detailBannerScriptUrl: parsed.scriptUrl,
+      detailBannerKey: parsed.containerId ? '' : parsed.key || prev.detailBannerKey,
+      detailBannerContainerId: parsed.containerId,
+      detailBannerWidth: parsed.width,
+      detailBannerHeight: parsed.height,
+    }));
+    showNotice(
+      'ok',
+      tr(
+        parsed.containerId
+          ? 'تم التعرف على Native Banner تلقائياً! اضغط «حفظ وتحديث» لتفعيله فوق التقييمات.'
+          : `تم استخراج بانر Adsterra (${parsed.width}×${parsed.height}) تلقائياً! اضغط «حفظ وتحديث» لتفعيله.`,
+        parsed.containerId
+          ? 'Native Banner detected! Click Save & Update to publish above ratings.'
+          : `Adsterra banner (${parsed.width}×${parsed.height}) extracted! Click Save & Update to publish.`
+      )
+    );
+  };
+
+  const handleClearAdsterraBanner = () => {
+    setAdSnippetPaste('');
+    setAdForm((prev) => ({
+      ...prev,
+      detailBannerEnabled: false,
+      detailBannerScriptUrl: '',
+      detailBannerKey: '',
+      detailBannerContainerId: '',
+      detailBannerWidth: 320,
+      detailBannerHeight: 50,
+    }));
   };
 
   const filteredUsers = useMemo(() => {
@@ -1690,7 +1857,7 @@ export function AdminDashboard({
                   className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-100 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
                 >
                   <RefreshCw className={`w-4 h-4 text-blue-400 shrink-0 ${syncingStats ? 'animate-spin' : ''}`} />
-                  <span>{tr('مزامنة سريعة', 'Quick Sync')}</span>
+                  <span>{tr('تنظيم وإصلاح القاعدة', 'Organize & Repair DB')}</span>
                 </button>
               </div>
             ) : (
@@ -1767,8 +1934,8 @@ export function AdminDashboard({
                       <RefreshCw className={`w-3.5 h-3.5 ${syncingStats ? 'animate-spin' : ''}`} />
                       <span>
                         {syncingStats
-                          ? tr('جاري المزامنة...', 'Syncing...')
-                          : tr('مزامنة التقييمات والتفاعلات الحقيقية', 'Sync Real Ratings & Reactions')}
+                          ? tr('جاري التنظيم والإصلاح...', 'Organizing & repairing...')
+                          : tr('تنظيم وإصلاح قاعدة البيانات', 'Organize & Repair DB')}
                       </span>
                     </button>
                     {confirmResetViews ? (
@@ -1840,6 +2007,240 @@ export function AdminDashboard({
                     <span>{overallAvgRating}</span>
                   </div>
                 </div>
+              </div>
+
+              {/* Real Live Database & Storage Access Diagnostics */}
+              <div className="bg-[#0B1220] border border-blue-500/45 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <h2 className="font-display text-base sm:text-lg font-extrabold text-white flex items-center gap-2">
+                      <Database className="w-5 h-5 text-blue-400 shrink-0" />
+                      <span>
+                        {tr(
+                          'إحصائيات الوصول إلى قاعدة البيانات والتخزين (حقيقي)',
+                          'Real Database & Storage Access Statistics'
+                        )}
+                      </span>
+                    </h2>
+                    <p className="text-xs text-zinc-400">
+                      {tr(
+                        'فحص مباشر حقيقي لحالة الاتصال بـ Firestore ومساحة Storage وتخزين الجهاز المحلي.',
+                        'Live real-time check for Cloud Firestore, Firebase Storage, and device local storage.'
+                      )}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={diagnosticsLoading}
+                    onClick={() => void handleRunDiagnostics(true)}
+                    className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${diagnosticsLoading ? 'animate-spin' : ''}`} />
+                    <span>
+                      {diagnosticsLoading
+                        ? tr('جاري الفحص الحقيقي...', 'Running Live Check...')
+                        : tr('فحص حقيقي الآن', 'Run Live Check')}
+                    </span>
+                  </button>
+                </div>
+
+                {!diagnostics && diagnosticsLoading ? (
+                  <div className="py-6 text-center text-xs text-blue-200 flex items-center justify-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+                    <span>{tr('جاري قياس الاتصال الفعلي وقراءة الإحصائيات...', 'Measuring live access & stats...')}</span>
+                  </div>
+                ) : diagnostics ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {/* Card 1: Cloud Firestore DB */}
+                    <div className="rounded-xl bg-[#07090F] border border-blue-500/35 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-300">
+                          <Database className="w-4 h-4 text-blue-400" />
+                          <span>Firestore DB</span>
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                            diagnostics.firestore.reachable
+                              ? 'bg-blue-600/20 border-blue-400/60 text-blue-200'
+                              : 'bg-zinc-900 border-zinc-700 text-zinc-300'
+                          }`}
+                        >
+                          {diagnostics.firestore.reachable
+                            ? tr('يعمل ومُتصل', 'Reachable')
+                            : tr('تعذر الوصول', 'Unreachable')}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5 text-xs text-zinc-300">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('زمن الاستجابة', 'Latency')}</span>
+                          <span className="font-mono-num font-bold text-white" dir="ltr">
+                            {diagnostics.firestore.latencyMs !== null
+                              ? `${diagnostics.firestore.latencyMs} ms`
+                              : '—'}
+                            {diagnostics.firestore.httpStatus
+                              ? ` (HTTP ${diagnostics.firestore.httpStatus})`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('الأعمال / الفصول', 'Series / Chapters')}</span>
+                          <span className="font-mono-num font-bold text-white" dir="ltr">
+                            {diagnostics.firestore.mangasCount} / {diagnostics.firestore.chaptersCount}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('المستخدمون / البلاغات', 'Users / Reports')}</span>
+                          <span className="font-mono-num font-bold text-white" dir="ltr">
+                            {diagnostics.firestore.usersCount} / {diagnostics.firestore.reportsCount}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('حزم الصور في القاعدة', 'Image Chunks')}</span>
+                          <span className="font-mono-num font-bold text-blue-300" dir="ltr">
+                            {diagnostics.firestore.chunkDocsCount} (~
+                            {diagnostics.firestore.estimatedDbMediaKb >= 1024
+                              ? `${(diagnostics.firestore.estimatedDbMediaKb / 1024).toFixed(1)} MB`
+                              : `${diagnostics.firestore.estimatedDbMediaKb} KB`}
+                            )
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Card 2: Firebase Storage Bucket */}
+                    <div className="rounded-xl bg-[#07090F] border border-blue-500/35 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-300">
+                          <UploadCloud className="w-4 h-4 text-blue-400" />
+                          <span>Firebase Storage</span>
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                            diagnostics.storage.state === 'ready'
+                              ? 'bg-blue-600/20 border-blue-400/60 text-blue-200'
+                              : 'bg-zinc-900 border-blue-500/40 text-blue-300'
+                          }`}
+                        >
+                          {diagnostics.storage.state === 'ready'
+                            ? tr('يعمل', 'Active')
+                            : diagnostics.storage.state === 'restricted'
+                            ? tr('متصل ومقيد بالصلاحيات', 'Reachable (Rules)')
+                            : diagnostics.storage.state === 'missing_bucket'
+                            ? tr('غير مفعّل في Console', 'Not Enabled (404)')
+                            : diagnostics.storage.state === 'offline'
+                            ? tr('غير متصل', 'Offline')
+                            : tr('غير متاح', 'Unreachable')}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5 text-xs text-zinc-300">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('زمن الاستجابة', 'Latency')}</span>
+                          <span className="font-mono-num font-bold text-white" dir="ltr">
+                            {diagnostics.storage.latencyMs !== null
+                              ? `${diagnostics.storage.latencyMs} ms`
+                              : '—'}
+                            {diagnostics.storage.httpStatus
+                              ? ` (HTTP ${diagnostics.storage.httpStatus})`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate font-mono" dir="ltr" title={diagnostics.storage.bucket}>
+                          {diagnostics.storage.bucket || '—'}
+                        </div>
+                        <p className="text-[11px] text-blue-200/90 leading-relaxed pt-1">
+                          {diagnostics.storage.state === 'missing_bucket'
+                            ? tr(
+                                'مساحة Storage غير مفعّلة حالياً في Firebase، لذلك يحفظ التطبيق جميع صور الفصول بأمان داخل Firestore Chunks.',
+                                'Storage bucket is not initialized yet, so chapter images are stored safely inside Firestore Chunks.'
+                              )
+                            : diagnostics.storage.state === 'ready'
+                            ? tr(
+                                'مساحة التخزين السحابية مستجيبة وتعمل بشكل طبيعي.',
+                                'Cloud Storage bucket is active and responding normally.'
+                              )
+                            : diagnostics.storage.state === 'restricted'
+                            ? tr(
+                                'الخادم متصل ولكن القواعد تقيد الوصول العام — صور الفصول محفوظة داخل Firestore Chunks.',
+                                'Bucket is reachable with restricted rules — chapters are safely served via Firestore Chunks.'
+                              )
+                            : tr(
+                                'تعذر الوصول لمساحة Storage حالياً — يعتمد التطبيق تلقائياً على Firestore Chunks.',
+                                'Storage unreachable right now — app uses Firestore Chunks automatically.'
+                              )}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Card 3: Local Device Offline Cache & Auth */}
+                    <div className="rounded-xl bg-[#07090F] border border-blue-500/35 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-300">
+                          <HardDrive className="w-4 h-4 text-blue-400" />
+                          <span>{tr('تخزين الجهاز المحلي', 'Local Storage')}</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md border border-blue-500/40 bg-blue-950/60 text-[11px] font-bold text-blue-200">
+                          {diagnostics.local.photosPermission === 'allowed'
+                            ? tr('صور: الكل', 'Photos: All')
+                            : diagnostics.local.photosPermission === 'limited'
+                            ? tr('صور: محددة', 'Photos: Limited')
+                            : tr('صور: متوقف', 'Photos: Off')}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5 text-xs text-zinc-300">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('فصول محفوظة أوفلاين', 'Offline Chapters')}</span>
+                          <span className="font-mono-num font-bold text-white">
+                            {diagnostics.local.cachedChapters}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('المساحة المستخدمة', 'Device Quota')}</span>
+                          <span className="font-mono-num font-bold text-white" dir="ltr">
+                            {diagnostics.local.usedMb !== null
+                              ? `${diagnostics.local.usedMb} MB`
+                              : '—'}
+                            {diagnostics.local.quotaMb !== null
+                              ? ` / ${diagnostics.local.quotaMb} MB`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('حالة الدخول', 'Auth Session')}</span>
+                          <span className="font-bold text-blue-300">
+                            {diagnostics.auth.signedIn && diagnostics.auth.emailVerified
+                              ? tr('موثّق', 'Verified')
+                              : diagnostics.auth.signedIn
+                              ? tr('غير موثّق', 'Unverified')
+                              : tr('زائر', 'Signed out')}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-zinc-500">{tr('حفظ دائم بالمتصفح', 'Persistent Storage')}</span>
+                          <span className="font-bold text-white">
+                            {diagnostics.local.persisted === true
+                              ? tr('مفعّل', 'Yes')
+                              : diagnostics.local.persisted === false
+                              ? tr('غير مفعّل', 'No')
+                              : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {diagnostics && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 pt-1 border-t border-zinc-800/80">
+                    <span className="font-mono" dir="ltr">
+                      DB: {diagnostics.firestore.databaseId}
+                    </span>
+                    <span className="font-mono-num">
+                      {tr('آخر فحص:', 'Last check:')}{' '}
+                      {new Date(diagnostics.checkedAt).toLocaleTimeString(isArabic ? 'ar-MA' : 'en-US')}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl overflow-hidden">
@@ -2215,6 +2616,103 @@ export function AdminDashboard({
           {/* 2. ADVANCED MANGA & CHAPTER PUBLISHING */}
           {section === 'mangas' && (
             <div className="space-y-6">
+              {/* Owner-Only Photos & Upload Permissions Card */}
+              {isExclusiveOwner && (
+                <div className="bg-[#0B1220] border border-blue-500/45 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-blue-300">
+                      <ImageIcon className="w-4 h-4 text-blue-400 shrink-0" />
+                      <span>
+                        {tr(
+                          'أذونات السماح بالصور والرفع (خاص بالمالك فقط)',
+                          'Photos & Upload Permissions (Owner Only)'
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      {tr(
+                        'تحكم خاص بك فقط في السماح بالكل أو صور محددة فقط أو إيقاف الصور.',
+                        'Owner-only control for Full Photo access, Specific Photos only, or disabling Photos.'
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPhotosPermissionBucket('allowed');
+                        setOwnerPhotosBucket('allowed');
+                        if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+                          void navigator.storage.persist().catch(() => {});
+                        }
+                        showNotice(
+                          'ok',
+                          tr('تم السماح بالوصول إلى جميع الصور.', 'Full photo gallery access enabled.')
+                        );
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                        ownerPhotosBucket === 'allowed' || ownerPhotosBucket === 'ask'
+                          ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white shadow-sm shadow-blue-950/60'
+                          : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-200 hover:text-white'
+                      }`}
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>{tr('السماح بالكل', 'Allow All')}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPhotosPermissionBucket('limited');
+                        setOwnerPhotosBucket('limited');
+                        if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+                          void navigator.storage.persist().catch(() => {});
+                        }
+                        showNotice(
+                          'ok',
+                          tr(
+                            'تم تفعيل الوصول المحدود إلى صور محددة فقط.',
+                            'Limited access to selected photos enabled.'
+                          )
+                        );
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                        ownerPhotosBucket === 'limited'
+                          ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white shadow-sm shadow-blue-950/60'
+                          : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-blue-300 hover:text-white'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>
+                        {ownerSpecificCount > 0
+                          ? tr(`صور محددة فقط (${ownerSpecificCount})`, `Specific Photos (${ownerSpecificCount})`)
+                          : tr('صور محددة فقط', 'Specific Photos')}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPhotosPermissionBucket('not_allowed');
+                        setOwnerPhotosBucket('not_allowed');
+                        showNotice(
+                          'ok',
+                          tr('تم إيقاف إذن السماح بالصور مؤقتاً.', 'Allow Photos permission paused.')
+                        );
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                        ownerPhotosBucket === 'not_allowed'
+                          ? 'bg-blue-600 hover:bg-blue-500 border-blue-500 text-white shadow-sm shadow-blue-950/60'
+                          : 'bg-[#07090F] hover:bg-blue-950/60 border-zinc-800 hover:border-blue-500/70 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      <span>{tr('إيقاف الصور', 'Disable Photos')}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Post-Publish Quick Action: Add Manga Chapters Immediately */}
               {justPublishedManga && (
                 <div className="bg-[#0B1220] border border-blue-500/60 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4 shadow-lg shadow-blue-950/30">
@@ -2363,21 +2861,22 @@ export function AdminDashboard({
                       <input
                         ref={coverFileInputRef}
                         type="file"
-                        accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.avif,.heic"
+                        accept="image/*"
+                        disabled={uploadingCover || !ownerPhotosAllowed}
                         onChange={handleCoverFileInput}
-                        className="hidden"
+                        className="sr-only"
                       />
 
                       <button
                         type="button"
-                        disabled={uploadingCover}
+                        disabled={uploadingCover || !ownerPhotosAllowed}
                         onClick={() => coverFileInputRef.current?.click()}
                         className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-xs font-bold transition-all cursor-pointer disabled:opacity-60"
                       >
                         <UploadCloud className="w-4 h-4" />
                         <span>
                           {uploadingCover
-                            ? tr(`جاري التجهيز ${coverUploadPct}%`, `Preparing ${coverUploadPct}%`)
+                            ? tr(`جاري الرفع ${coverUploadPct}%`, `Uploading ${coverUploadPct}%`)
                             : tr('رفع غلاف من الجهاز', 'Upload Cover Image')}
                         </span>
                       </button>
@@ -2393,7 +2892,7 @@ export function AdminDashboard({
                           <div className="flex items-center gap-1.5 text-[11px] font-bold text-blue-300">
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                             <span>
-                              {tr('تم تجهيز غلاف مرفوع من الجهاز', 'Device cover image ready')}
+                              {tr('تم إرفاق صورة الغلاف بنجاح', 'Cover image attached')}
                             </span>
                           </div>
                           <button
@@ -2845,7 +3344,14 @@ export function AdminDashboard({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedMangaForChapters(null)}
+                        onClick={() => {
+                          setSelectedMangaForChapters(null);
+                          try {
+                            window.sessionStorage.removeItem('xmanga_admin_chapter_manga_id');
+                          } catch {
+                            // ignore
+                          }
+                        }}
                         className="px-3 py-1.5 min-h-[36px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-xs font-semibold text-zinc-200 hover:text-white transition-all cursor-pointer whitespace-nowrap"
                       >
                         {tr('إغلاق', 'Close')}
@@ -2921,8 +3427,112 @@ export function AdminDashboard({
                       }}
                       onUploadingChange={setUploadingChapterPages}
                       isArabic={isArabic}
+                      isOwner={isExclusiveOwner}
                       onNotify={showNotice}
                     />
+
+                    {/* Active Network & VPN Tunnel Detector Bar */}
+                    <div className="rounded-xl bg-[#07090F] border border-blue-500/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-blue-200">
+                        <Wifi className="w-4 h-4 text-blue-400 shrink-0" />
+                        <span className="font-bold">
+                          {tr('حالة الشبكة:', 'Network:')}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-blue-950/70 border border-blue-500/40 font-bold text-white">
+                          {networkHealth.tier === 'offline'
+                            ? tr('غير متصل', 'Offline')
+                            : networkHealth.tier === 'critical'
+                            ? tr('مضغوط / بطيء جداً (صفحة بصفحة)', 'Throttled / Slow (1-by-1 safe mode)')
+                            : networkHealth.tier === 'vpn_slow'
+                            ? tr('شبكة مكيّفة تلقائياً (صفحة بصفحة)', 'Auto-Adaptive (1-by-1 paced)')
+                            : networkHealth.tier === 'steady'
+                            ? tr('مستقر (حزم خفيفة)', 'Steady (Light chunks)')
+                            : tr('سريع', 'Fast')}
+                        </span>
+                        {networkHealth.rttMs !== null && (
+                          <span className="font-mono-num text-[11px] text-zinc-400" dir="ltr">
+                            {networkHealth.rttMs}ms
+                          </span>
+                        )}
+                        {networkHealth.uploadKbps !== null && (
+                          <span className="font-mono-num text-[11px] text-blue-300" dir="ltr">
+                            {networkHealth.uploadKbps >= 1000
+                              ? `${(networkHealth.uploadKbps / 1000).toFixed(1)} Mbps`
+                              : `${networkHealth.uploadKbps} Kbps`}
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={probingNetwork || savingChapter}
+                        onClick={() => {
+                          setProbingNetwork(true);
+                          void probeLiveNetworkHealth(true)
+                            .then((snap) => {
+                              setNetworkHealth(snap);
+                              showNotice(
+                                'ok',
+                                snap.online
+                                  ? tr(
+                                      `تم فحص الشبكة (${snap.rttMs ?? '--'}ms) وضبط الرفع تلقائياً.`,
+                                      `Network checked (${snap.rttMs ?? '--'}ms) — upload pacing adjusted.`
+                                    )
+                                  : tr('لا يوجد اتصال بالإنترنت حالياً.', 'Currently offline.')
+                              );
+                            })
+                            .finally(() => setProbingNetwork(false));
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[32px] rounded-lg bg-[#101218] hover:bg-blue-950/70 border border-blue-500/40 text-[11px] font-bold text-blue-300 hover:text-white transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${probingNetwork ? 'animate-spin' : ''}`} />
+                        <span>{tr('فحص الشبكة الآن', 'Check Network')}</span>
+                      </button>
+                    </div>
+
+                    {savingChapter && chapterUploadProgress && chapterUploadProgress.total > 0 && (
+                      <div className="rounded-xl bg-[#0B1220] border border-blue-500/50 p-3.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-white">
+                            {tr(
+                              `جاري الرفع المباشر (${chapterUploadProgress.done} / ${chapterUploadProgress.total} صفحة)`,
+                              `Direct cloud upload (${chapterUploadProgress.done} / ${chapterUploadProgress.total} pages)`
+                            )}
+                          </span>
+                          <span className="font-mono-num text-[11px] text-blue-300" dir="ltr">
+                            {Math.round(
+                              (chapterUploadProgress.done / chapterUploadProgress.total) * 100
+                            )}
+                            %
+                            {chapterUploadProgress.totalBytes && chapterUploadProgress.totalBytes > 0
+                              ? ` · ${(
+                                  (chapterUploadProgress.uploadedBytes || 0) /
+                                  (1024 * 1024)
+                                ).toFixed(1)} / ${(
+                                  chapterUploadProgress.totalBytes /
+                                  (1024 * 1024)
+                                ).toFixed(1)} MB`
+                              : ''}
+                            {chapterUploadProgress.network?.uploadKbps
+                              ? ` · ${chapterUploadProgress.network.uploadKbps} Kbps`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-zinc-900 overflow-hidden">
+                          <div
+                            className="h-full bg-blue-500 transition-all duration-200"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round(
+                                  (chapterUploadProgress.done / chapterUploadProgress.total) * 100
+                                )
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {chapterFormSuccess && (
                       <div
@@ -2954,7 +3564,7 @@ export function AdminDashboard({
                       )}
                       <span>
                         {uploadingChapterPages
-                          ? tr('جاري تجهيز الصور...', 'Optimizing images...')
+                          ? tr('جاري الانتظار...', 'Please wait...')
                           : savingChapter
                           ? chapterUploadProgress && chapterUploadProgress.total > 0
                             ? tr(
@@ -2985,12 +3595,16 @@ export function AdminDashboard({
                         {tr('لا توجد فصول منشورة بعد.', 'No published chapters yet.')}
                       </div>
                     ) : (
-                      chaptersList.map((ch) => (
+                      chaptersList.map((ch) => {
+                        const isMissingImages = Boolean(missingChunkChapterIds[ch.id]);
+                        return (
                         <div
                           key={ch.id}
-                          className="py-2.5 flex items-center justify-between gap-3 text-sm"
+                          className={`py-2.5 flex items-center justify-between gap-3 text-sm ${
+                            isMissingImages ? 'px-2.5 rounded-xl bg-blue-950/25 border border-blue-500/40 my-1' : ''
+                          }`}
                         >
-                          <div className="truncate flex items-center gap-2.5">
+                          <div className="truncate flex items-center gap-2.5 flex-wrap">
                             <span className="font-mono-num text-blue-400 font-bold">
                               #{ch.number}
                             </span>
@@ -2998,6 +3612,11 @@ export function AdminDashboard({
                             <span className="px-2 py-0.5 rounded-md bg-[#07090F] border border-blue-500/30 font-mono-num text-[10px] font-bold text-blue-300 shrink-0">
                               {ch.pages.length} {tr('صفحة', 'pages')}
                             </span>
+                            {isMissingImages && (
+                              <span className="px-2 py-0.5 rounded-md bg-[#07090F] border border-blue-400/60 text-[10px] font-bold text-white shrink-0">
+                                {tr('صور غير مرفوعة — أعد الرفع', 'Images missing — re-upload')}
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <button
@@ -3017,8 +3636,29 @@ export function AdminDashboard({
                                       ch.id,
                                       ch.pages
                                     );
+                                    const validEntries = resolved
+                                      .map((url, idx) => ({ url, idx }))
+                                      .filter((item) => item.url.trim().length > 0);
+                                    const missingCount = resolved.length - validEntries.length;
+                                    if (validEntries.length === 0 && resolved.length > 0) {
+                                      const warnMsg = tr(
+                                        'هذا الفصل لم تكتمل صوره سابقاً (0 صور محفوظة). ارفع الصور أدناه ثم اضغط "حفظ تعديل الفصل".',
+                                        'This chapter has 0 saved images from an interrupted upload. Upload its pages below, then click Save Chapter.'
+                                      );
+                                      setChapterFormError(warnMsg);
+                                      showNotice('err', warnMsg);
+                                    } else if (missingCount > 0) {
+                                      const warnMsg = tr(
+                                        `تعذر تحميل ${missingCount} من صفحات هذا الفصل؛ لا تحفظ التعديل قبل التأكد من الاتصال أو إعادة رفع الصفحات المفقودة.`,
+                                        `Could not load ${missingCount} page(s) of this chapter; do not save before checking your connection or re-uploading missing pages.`
+                                      );
+                                      setChapterFormError(warnMsg);
+                                      showNotice('err', warnMsg);
+                                    } else {
+                                      setChapterFormError(null);
+                                    }
                                     setScheduledPages(
-                                      resolved.map((url, idx) => ({
+                                      validEntries.map(({ url, idx }) => ({
                                         uid: `edit_${ch.id}_${idx}`,
                                         url,
                                         name:
@@ -3036,9 +3676,13 @@ export function AdminDashboard({
                                   }
                                 })();
                               }}
-                              className="px-3 py-1.5 min-h-[34px] rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-xs font-semibold text-zinc-200 hover:text-white transition-all cursor-pointer"
+                              className={`px-3 py-1.5 min-h-[34px] rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                                isMissingImages
+                                  ? 'bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white'
+                                  : 'bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-200 hover:text-white'
+                              }`}
                             >
-                              {tr('تعديل', 'Edit')}
+                              {isMissingImages ? tr('إعادة رفع', 'Re-upload') : tr('تعديل', 'Edit')}
                             </button>
                             {confirmDeleteChapterId === ch.id ? (
                               <div className="inline-flex items-center gap-1">
@@ -3068,7 +3712,8 @@ export function AdminDashboard({
                             )}
                           </div>
                         </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -3625,25 +4270,32 @@ export function AdminDashboard({
 
                 <form onSubmit={handleSaveAdSettings} className="space-y-5">
                   <div className="space-y-2">
-                    <label htmlFor="primary-ad-url" className="block text-sm font-bold text-white">
-                      {tr('رابط الإعلان الرئيسي (خانة طويلة)', 'Primary Ad URL (Long Input)')}
+                    <label htmlFor="primary-ad-url" className="flex flex-wrap items-center justify-between gap-2 text-sm font-bold text-white">
+                      <span>{tr('رابط الإعلان الرئيسي أو فيسبوك (خانة طويلة)', 'Primary Ad or Facebook URL')}</span>
+                      {isFacebookUrl(adForm.primaryAdUrl) && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600/20 border border-blue-500/50 text-[11px] font-bold text-blue-300">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{tr('رابط فيسبوك معتمد', 'Facebook link approved')}</span>
+                        </span>
+                      )}
                     </label>
                     <input
                       id="primary-ad-url"
-                      type="url"
+                      type="text"
+                      inputMode="url"
                       dir="ltr"
                       maxLength={BLUEPRINT_LIMITS.urlMax}
                       value={adForm.primaryAdUrl}
                       onChange={(e) =>
                         setAdForm((prev) => ({ ...prev, primaryAdUrl: e.target.value }))
                       }
-                      placeholder="https://your-sponsor-link.com/campaign?ref=xmanga"
+                      placeholder="https://facebook.com/yourpage أو https://your-sponsor-link.com"
                       className="w-full min-h-[50px] px-4 py-3 rounded-xl bg-[#07090F] border border-zinc-800 focus:border-blue-500 focus:outline-none text-sm font-mono text-zinc-100 placeholder:text-zinc-600"
                     />
                     <p className="text-xs text-zinc-400">
                       {tr(
-                        'يُستخدم هذا الرابط تلقائياً لجميع الأزرار الأربعة ما لم تحدد رابطاً مخصصاً لأحد الأزرار.',
-                        'This URL applies to all 4 buttons automatically unless a custom URL is set per slot.'
+                        'روابط فيسبوك (facebook.com / fb.com / fb.watch) والروابط الخارجية معتمدة بالكامل — تتم إضافة https:// تلقائياً عند الحفظ.',
+                        'Facebook (facebook.com / fb.com / fb.watch) and external links are fully approved — https:// is added automatically.'
                       )}
                     </p>
                   </div>
@@ -3661,8 +4313,14 @@ export function AdminDashboard({
                         key={slot.idx}
                         className="p-4 rounded-xl bg-[#07090F] border border-zinc-800 space-y-3"
                       >
-                        <div className="text-xs font-bold text-blue-300">
-                          {tr(`الزر رقم ${slot.idx}`, `Button #${slot.idx}`)}
+                        <div className="flex items-center justify-between gap-2 text-xs font-bold text-blue-300">
+                          <span>{tr(`الزر رقم ${slot.idx}`, `Button #${slot.idx}`)}</span>
+                          {isFacebookUrl(adForm[slot.urlKey]) && (
+                            <span className="inline-flex items-center gap-1 text-[10px] text-blue-200">
+                              <CheckCircle2 className="w-3 h-3 text-blue-400" />
+                              <span>{tr('فيسبوك معتمد', 'Facebook OK')}</span>
+                            </span>
+                          )}
                         </div>
                         <input
                           type="text"
@@ -3676,7 +4334,8 @@ export function AdminDashboard({
                           className="w-full min-h-[40px] px-3 rounded-lg bg-zinc-950 border border-zinc-700 focus:border-blue-500 focus:outline-none text-sm text-white"
                         />
                         <input
-                          type="url"
+                          type="text"
+                          inputMode="url"
                           dir="ltr"
                           maxLength={BLUEPRINT_LIMITS.urlMax}
                           value={adForm[slot.urlKey]}
@@ -3684,13 +4343,231 @@ export function AdminDashboard({
                             setAdForm((prev) => ({ ...prev, [slot.urlKey]: e.target.value }))
                           }
                           placeholder={tr(
-                            'رابط مخصص (اختياري — يعتمد الرابط الرئيسي إذا ترك فارغاً)',
-                            'Custom URL (optional — uses primary URL if left empty)'
+                            'رابط مخصص أو فيسبوك (اختياري — يعتمد الرئيسي إذا ترك فارغاً)',
+                            'Custom or Facebook URL (optional — uses primary if empty)'
                           )}
                           className="w-full min-h-[38px] px-3 rounded-lg bg-zinc-950 border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono text-zinc-300 placeholder:text-zinc-600"
                         />
                       </div>
                     ))}
+                  </div>
+
+                  {/* Adsterra Detail Banner (Only Above Ratings) */}
+                  <div className="p-4 sm:p-5 rounded-2xl bg-[#07090F] border border-blue-500/40 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+                      <div>
+                        <h3 className="font-display text-base font-bold text-white">
+                          {tr(
+                            'بانر Adsterra فوق التقييمات (صفحة معلومات العمل فقط)',
+                            'Adsterra Banner Above Ratings (Series Details Only)'
+                          )}
+                        </h3>
+                        <p className="text-xs text-zinc-400 mt-0.5">
+                          {tr(
+                            'يظهر هذا البانر بسرعة عالية وبتحميل معزول فوق قسم تقييمات القراء داخل صفحة معلومات الأنمي/المانغا فقط.',
+                            'Loads lazily in an isolated fast frame right above reader ratings on the series details view only.'
+                          )}
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-sm font-bold text-blue-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={adForm.detailBannerEnabled}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerEnabled: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 accent-blue-600 rounded"
+                        />
+                        <span>{tr('تفعيل البانر فوق التقييمات', 'Enable Banner Above Ratings')}</span>
+                      </label>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label
+                        htmlFor="adsterra-snippet-paste"
+                        className="block text-xs font-bold text-blue-300"
+                      >
+                        {tr(
+                          'الصق كود Adsterra الكامل هنا للاستخراج التلقائي (Banner 320×50 / 728×90 / 300×250 أو Native Banner):',
+                          'Paste your full Adsterra snippet here to auto-extract fields:'
+                        )}
+                      </label>
+                      <textarea
+                        id="adsterra-snippet-paste"
+                        rows={3}
+                        dir="ltr"
+                        value={adSnippetPaste}
+                        onChange={(e) => handleParseAdsterraCode(e.target.value)}
+                        placeholder={'<script type="text/javascript">atOptions = { \'key\': \'...\', \'format\': \'iframe\', \'height\': 50, \'width\': 320, \'params\': {} };</script><script type="text/javascript" src="https://.../invoke.js"></script>'}
+                        className="w-full p-3 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono text-zinc-100 placeholder:text-zinc-600"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-bold text-zinc-400">
+                          {tr('مقاسات سريعة:', 'Quick Sizes:')}
+                        </span>
+                        {[
+                          { label: tr('320×50 موبايل', '320×50 Mobile'), w: 320, h: 50 },
+                          { label: tr('300×250 مربع', '300×250 Box'), w: 300, h: 250 },
+                          { label: tr('728×90 عريض', '728×90 Wide'), w: 728, h: 90 },
+                          { label: tr('Native تلقائي', 'Native Auto'), w: 0, h: 110 },
+                        ].map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              setAdForm((prev) => ({
+                                ...prev,
+                                detailBannerWidth: preset.w,
+                                detailBannerHeight: preset.h,
+                              }))
+                            }
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                              adForm.detailBannerWidth === preset.w &&
+                              adForm.detailBannerHeight === preset.h
+                                ? 'bg-blue-600 border-blue-500 text-white'
+                                : 'bg-[#101218] border-zinc-800 hover:border-blue-500/60 text-zinc-300'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {adForm.detailBannerScriptUrl && (
+                          <span className="px-2 py-0.5 rounded-md bg-blue-600/20 border border-blue-500/40 text-[10px] font-bold text-blue-200 whitespace-nowrap">
+                            {adForm.detailBannerContainerId
+                              ? 'Native Banner'
+                              : `${adForm.detailBannerWidth || 320}×${adForm.detailBannerHeight || 50}`}
+                          </span>
+                        )}
+                        {(adForm.detailBannerScriptUrl || adSnippetPaste) && (
+                          <button
+                            type="button"
+                            onClick={handleClearAdsterraBanner}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#101218] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/60 text-[11px] font-semibold text-zinc-300 hover:text-white cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>{tr('مسح البانر', 'Clear')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      {tr(
+                        'لأفضل سرعة واستجابة على الهواتف وتطبيق أندرويد (APK)، يُنصح بمقاس 320×50 أو Native Banner.',
+                        'For fastest mobile and Android APK loading, 320×50 or Native Banner is recommended.'
+                      )}
+                    </p>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="space-y-1.5 md:col-span-2">
+                        <label className="text-xs font-bold text-zinc-300">
+                          {tr('رابط سكربت Adsterra (invoke.js)', 'Adsterra Script URL (invoke.js)')}
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="url"
+                          dir="ltr"
+                          maxLength={BLUEPRINT_LIMITS.urlMax}
+                          value={adForm.detailBannerScriptUrl}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerScriptUrl: e.target.value,
+                            }))
+                          }
+                          placeholder="https://www.highperformanceformat.com/xxxxxxxx/invoke.js"
+                          className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono text-zinc-100 placeholder:text-zinc-600"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-zinc-300">
+                          {tr('مفتاح الإعلان (atOptions Key)', 'Banner Key (atOptions)')}
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          maxLength={BLUEPRINT_LIMITS.adIdentifierMax}
+                          value={adForm.detailBannerKey}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerKey: e.target.value,
+                            }))
+                          }
+                          placeholder="a1b2c3d4e5f6..."
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono text-zinc-100 placeholder:text-zinc-600"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-zinc-300">
+                          {tr('معرّف الحاوية (لـ Native Banner فقط - اختياري)', 'Container ID (Native Banner only - optional)')}
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          maxLength={BLUEPRINT_LIMITS.adIdentifierMax}
+                          value={adForm.detailBannerContainerId}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerContainerId: e.target.value,
+                            }))
+                          }
+                          placeholder="container-xxxxxxxx"
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono text-zinc-100 placeholder:text-zinc-600"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-zinc-300">
+                          {tr('العرض (px — 0 للتلقائي)', 'Width (px — 0 for auto)')}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1200}
+                          dir="ltr"
+                          value={adForm.detailBannerWidth}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerWidth: Math.min(1200, Math.max(0, Number(e.target.value) || 0)),
+                            }))
+                          }
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono-num text-zinc-100"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-zinc-300">
+                          {tr('الارتفاع (px)', 'Height (px)')}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={600}
+                          dir="ltr"
+                          value={adForm.detailBannerHeight}
+                          onChange={(e) =>
+                            setAdForm((prev) => ({
+                              ...prev,
+                              detailBannerHeight: Math.min(600, Math.max(0, Number(e.target.value) || 0)),
+                            }))
+                          }
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-[#101218] border border-zinc-800 focus:border-blue-500 focus:outline-none text-xs font-mono-num text-zinc-100"
+                        />
+                      </div>
+                    </div>
                   </div>
 
                   <button
@@ -3702,20 +4579,32 @@ export function AdminDashboard({
                     <span>
                       {savingAds
                         ? tr('جاري الحفظ...', 'Saving...')
-                        : tr('حفظ وتحديث شريط الإعلانات', 'Save & Update Ad Bar')}
+                        : tr('حفظ وتحديث إعدادات الإعلانات', 'Save & Update Ad Settings')}
                     </span>
                   </button>
                 </form>
               </div>
 
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-zinc-400 px-1">
-                  {tr(
-                    'معاينة مباشرة للأزرار الأربعة أسفل التطبيق:',
-                    'Live Preview of Bottom 4 Buttons:'
-                  )}
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-zinc-400 px-1">
+                    {tr(
+                      'معاينة بانر Adsterra (يظهر فوق التقييمات في معلومات العمل فقط):',
+                      'Adsterra Banner Preview (appears above ratings in series details only):'
+                    )}
+                  </div>
+                  <AdsterraBannerSlot adSettings={adForm} contextKey="admin-preview" previewMode />
                 </div>
-                <AdButtonsBar adSettings={adForm} previewMode />
+
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-zinc-400 px-1">
+                    {tr(
+                      'معاينة مباشرة للأزرار الأربعة أسفل التطبيق:',
+                      'Live Preview of Bottom 4 Buttons:'
+                    )}
+                  </div>
+                  <AdButtonsBar adSettings={adForm} previewMode />
+                </div>
               </div>
             </div>
           )}

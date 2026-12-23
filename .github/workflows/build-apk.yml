@@ -46,6 +46,30 @@ jobs:
           if [ -n "${ANDROID_HOME:-}" ]; then
             echo "sdk.dir=$ANDROID_HOME" > android/local.properties
           fi
+          mkdir -p android/app/src/main/java/com/xmanga/app
+          printf '%s\n' \
+            'package com.xmanga.app;' \
+            '' \
+            'import android.webkit.CookieManager;' \
+            'import android.webkit.WebSettings;' \
+            'import android.webkit.WebView;' \
+            'import com.getcapacitor.BridgeActivity;' \
+            '' \
+            'public class MainActivity extends BridgeActivity {' \
+            '  @Override' \
+            '  public void onStart() {' \
+            '    super.onStart();' \
+            '    if (this.bridge != null && this.bridge.getWebView() != null) {' \
+            '      WebView webView = this.bridge.getWebView();' \
+            '      CookieManager cookieManager = CookieManager.getInstance();' \
+            '      cookieManager.setAcceptCookie(true);' \
+            '      cookieManager.setAcceptThirdPartyCookies(webView, true);' \
+            '      WebSettings settings = webView.getSettings();' \
+            '      settings.setDomStorageEnabled(true);' \
+            '      settings.setJavaScriptCanOpenWindowsAutomatically(true);' \
+            '    }' \
+            '  }' \
+            '}' > android/app/src/main/java/com/xmanga/app/MainActivity.java
 
       - name: Apply X-Manga app icon
         run: |

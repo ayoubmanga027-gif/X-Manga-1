@@ -165,6 +165,15 @@ export function normalizeUserNotification(
 
 export function normalizeAdSettings(raw: Record<string, unknown> | undefined): AdSettings {
   const data = raw ?? {};
+  const storedScriptUrl = safeString(data.detailBannerScriptUrl).trim();
+  const hasStoredBanner = Boolean(storedScriptUrl);
+  const rawWidth = typeof data.detailBannerWidth === 'number' && Number.isFinite(data.detailBannerWidth)
+    ? Math.trunc(data.detailBannerWidth)
+    : DEFAULT_AD_SETTINGS.detailBannerWidth;
+  const rawHeight = typeof data.detailBannerHeight === 'number' && Number.isFinite(data.detailBannerHeight)
+    ? Math.trunc(data.detailBannerHeight)
+    : DEFAULT_AD_SETTINGS.detailBannerHeight;
+
   return {
     enabled: typeof data.enabled === 'boolean' ? data.enabled : DEFAULT_AD_SETTINGS.enabled,
     primaryAdUrl: safeString(data.primaryAdUrl, DEFAULT_AD_SETTINGS.primaryAdUrl),
@@ -176,6 +185,22 @@ export function normalizeAdSettings(raw: Record<string, unknown> | undefined): A
     btn3Url: safeString(data.btn3Url),
     btn4Label: safeString(data.btn4Label).trim() || DEFAULT_AD_SETTINGS.btn4Label,
     btn4Url: safeString(data.btn4Url),
+    detailBannerEnabled: hasStoredBanner
+      ? typeof data.detailBannerEnabled === 'boolean'
+        ? data.detailBannerEnabled
+        : DEFAULT_AD_SETTINGS.detailBannerEnabled
+      : DEFAULT_AD_SETTINGS.detailBannerEnabled,
+    detailBannerScriptUrl: hasStoredBanner
+      ? storedScriptUrl
+      : DEFAULT_AD_SETTINGS.detailBannerScriptUrl,
+    detailBannerKey: hasStoredBanner
+      ? safeString(data.detailBannerKey).replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 80)
+      : DEFAULT_AD_SETTINGS.detailBannerKey,
+    detailBannerContainerId: hasStoredBanner
+      ? safeString(data.detailBannerContainerId).replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 80)
+      : DEFAULT_AD_SETTINGS.detailBannerContainerId,
+    detailBannerWidth: hasStoredBanner ? Math.min(1200, Math.max(0, rawWidth)) : DEFAULT_AD_SETTINGS.detailBannerWidth,
+    detailBannerHeight: hasStoredBanner ? Math.min(600, Math.max(0, rawHeight)) : DEFAULT_AD_SETTINGS.detailBannerHeight,
     updatedBy: safeString(data.updatedBy, DEFAULT_AD_SETTINGS.updatedBy),
     updatedAt: data.updatedAt,
   };

@@ -23,6 +23,29 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  button, a, [role="button"], select {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+button.transition-all,
+a.transition-all,
+[role="button"].transition-all {
+  transition-property: transform, opacity, background-color, border-color, color;
+  transition-duration: 75ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+button:active:not(:disabled),
+[role="button"]:active:not([aria-disabled="true"]) {
+  transition-duration: 45ms;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -114,6 +114,12 @@ export interface AdSettings {
   btn3Url: string;
   btn4Label: string;
   btn4Url: string;
+  detailBannerEnabled: boolean;
+  detailBannerScriptUrl: string;
+  detailBannerKey: string;
+  detailBannerContainerId: string;
+  detailBannerWidth: number;
+  detailBannerHeight: number;
   updatedBy: string;
   updatedAt?: unknown;
 }

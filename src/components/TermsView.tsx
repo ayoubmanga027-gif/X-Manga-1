@@ -22,11 +22,11 @@ export function TermsView({ onBack }: TermsViewProps) {
         },
         {
           icon: MessageSquareWarning,
-          title: '2. قوانين التعليقات والتقييمات',
+          title: '2. التقييمات والتفاعلات وإغلاق التعليقات',
           points: [
-            'يجب احترام جميع القرّاء والمؤلفين؛ يُمنع السب أو التنمر أو نشر روابط ترويجية عشوائية في التعليقات.',
-            'يُمنع حرق الأحداث (Spoilers) في التعليقات دون تنبيه واضح في بداية التعليق.',
-            'تحتفظ إدارة المنصة بحق حذف أي تعليق مخالف أو حظر الحسابات المخالفة بشكل فوري من قاعدة البيانات.',
+            'التعليقات مقفولة بشكل دائم على جميع الأعمال لضمان بيئة قراءة هادئة وآمنة وخالية من الإساءة أو حرق الأحداث (Spoilers).',
+            'يمكن للقرّاء المسجلين التفاعل مع الأعمال وتقييمها من 1 إلى 5 نجوم، وتُجمع كل التقييمات تلقائياً في قاعدة البيانات لحساب المعدل الدقيق لكل عمل.',
+            'تحتفظ إدارة المنصة بحق تقييد أو حظر أي حساب يحاول التلاعب بالتقييمات أو التفاعلات أو إساءة استخدام نظام البلاغات.',
           ],
         },
         {
@@ -41,8 +41,9 @@ export function TermsView({ onBack }: TermsViewProps) {
           icon: Lock,
           title: '4. الخصوصية وحماية البيانات والروابط',
           points: [
-            'تُعزل بيانات البريد الإلكتروني للمستخدمين في قاعدة البيانات ولا تظهر للعامة، ويقتصر الاطلاع عليها على صاحب الحساب والمشرف فقط.',
-            'يتم فحص جميع الروابط الخارجية والروابط الدعائية في شريط الإعلانات لضمان خلوّها من الأكواد الضارة.',
+            'تُعزل بيانات البريد الإلكتروني للمستخدمين في Firestore ولا تظهر للعامة، ويقتصر الاطلاع عليها على صاحب الحساب والمالك أو المشرفين المعتمدين لإدارة المنصة فقط.',
+            'لا يمكن لأي مستخدم تعديل صلاحيته أو حظر غيره أو تعديل الفصول إلا وفق قواعد الأمان الصارمة (مالك المنصة أو مشرف نشط بصلاحيات محدودة).',
+            'يتم فحص جميع الروابط الخارجية وصور الأغلفة والفصول وروابط الإعلانات لحماية المستخدمين من الروابط غير الآمنة أو الضارة.',
           ],
         },
       ]
@@ -58,11 +59,11 @@ export function TermsView({ onBack }: TermsViewProps) {
         },
         {
           icon: MessageSquareWarning,
-          title: '2. Comments & Ratings Guidelines',
+          title: '2. Ratings, Reactions & Locked Comments',
           points: [
-            'Respect all readers and creators; harassment, hate speech, or spam links in comments are prohibited.',
-            'Avoid posting spoilers without a clear warning at the beginning of your comment.',
-            'Moderation may remove reported comments or restrict violating accounts directly.',
+            'Comments are permanently disabled across all series to keep reading clean, respectful, and spoiler-free.',
+            'Signed-in readers can react and submit a verified 1–5 star rating per series; all ratings are aggregated automatically to compute the exact score.',
+            'Administration may restrict or ban accounts attempting to manipulate ratings, reactions, or moderation reports.',
           ],
         },
         {
@@ -77,8 +78,9 @@ export function TermsView({ onBack }: TermsViewProps) {
           icon: Lock,
           title: '4. Privacy, Data Protection & Links',
           points: [
-            'User email addresses are strictly isolated in Firestore and visible only to the account owner and administrator.',
-            'All external links and ad bar URLs are validated to block unsafe scripts or protocols.',
+            'User email addresses are strictly isolated in Firestore and visible only to the account owner, platform owner, or approved active moderators.',
+            'Role changes, catalog publishing, and chapter edits are enforced strictly by Firestore security rules.',
+            'All external links, cover/page media sources, and ad bar URLs are validated to block unsafe scripts or protocols.',
           ],
         },
       ];

@@ -32,7 +32,7 @@ export function StarRating({
   const hasRatings = ratingCount > 0;
   const avg = hasRatings ? ratingSum / ratingCount : 0;
   const formattedAvg = hasRatings ? avg.toFixed(1) : '';
-  const activeStars = hoverValue ?? userRating ?? (hasRatings ? Math.round(avg) : 0);
+  const activeStars = hoverValue ?? (hasRatings ? Math.round(avg) : 0);
 
   if (compact) {
     if (!hasRatings) {
@@ -86,8 +86,13 @@ export function StarRating({
               key={star}
               type="button"
               disabled={disabled}
-              onMouseEnter={() => canRate && setHoverValue(star)}
+              onMouseEnter={() => {
+                if (canRate && typeof window !== 'undefined' && window.matchMedia('(hover: hover)').matches) {
+                  setHoverValue(star);
+                }
+              }}
               onClick={() => {
+                setHoverValue(null);
                 if (!canRate) {
                   onRequireSignIn?.();
                   return;
@@ -95,7 +100,7 @@ export function StarRating({
                 onRate?.(star);
               }}
               aria-label={`${star} ${t.ratings.outOfFive}`}
-              className="p-1 min-w-[32px] min-h-[32px] flex items-center justify-center rounded-md hover:bg-zinc-800/80 transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              className="p-1.5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md hover:bg-zinc-800/80 transition-transform duration-75 active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Star
                 className={`w-5 h-5 transition-colors ${

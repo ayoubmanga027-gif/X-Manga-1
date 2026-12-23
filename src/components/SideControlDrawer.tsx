@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Award,
   Bookmark,
@@ -11,9 +11,12 @@ import {
   Globe,
   Hash,
   Home,
+  Layers,
   LayoutGrid,
   LogOut,
   MapPin,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   RotateCcw,
   Rows,
@@ -23,11 +26,22 @@ import {
   Sparkles,
   User as UserIcon,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { useI18n } from '../i18n/I18nContext';
+import {
+  READER_ZOOM_MAX,
+  READER_ZOOM_MIN,
+  READER_ZOOM_STEP,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_STEP,
+  useI18n,
+} from '../i18n/I18nContext';
 import { UserProfile } from '../types';
 import { GoogleIcon } from './GoogleIcon';
 import { ActiveTab } from './Navbar';
+import { PermissionsPanel } from './PermissionsPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SideControlDrawerProps {
@@ -70,6 +84,7 @@ export function SideControlDrawer({
     reloadTranslationFile,
     downloadTranslationFile,
   } = useI18n();
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -165,9 +180,11 @@ export function SideControlDrawer({
         className="fixed inset-0 bg-black/65 backdrop-blur-sm cursor-pointer"
       />
 
-      {/* Half-layer Side Panel */}
+      {/* Half-layer Side Panel (Expandable) */}
       <aside
-        className={`fixed top-0 bottom-0 ${sidePositionClass} z-10 w-[88vw] sm:w-[50vw] max-w-xl bg-[#0C0C10] shadow-2xl flex flex-col`}
+        className={`fixed top-0 bottom-0 ${sidePositionClass} z-10 ${
+          drawerExpanded ? 'w-[96vw] sm:w-[76vw] max-w-3xl' : 'w-[88vw] sm:w-[50vw] max-w-xl'
+        } bg-[#0C0C10] shadow-2xl flex flex-col transition-[width,max-width] duration-200`}
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between gap-3 bg-[#101015]">
@@ -181,14 +198,29 @@ export function SideControlDrawer({
             <p className="text-[11px] text-zinc-400 truncate mt-0.5">{t.drawer.subtitle}</p>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t.drawer.close}
-            className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-200 hover:text-white transition-all cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDrawerExpanded((prev) => !prev)}
+              aria-label={drawerExpanded ? t.drawer.collapseDrawer : t.drawer.expandDrawer}
+              title={drawerExpanded ? t.drawer.collapseDrawer : t.drawer.expandDrawer}
+              className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-blue-400 hover:text-white transition-all cursor-pointer shrink-0"
+            >
+              {drawerExpanded ? (
+                <Minimize2 className="w-4 h-4" />
+              ) : (
+                <Maximize2 className="w-4 h-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t.drawer.close}
+              className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-[#07090F] hover:bg-blue-950/60 border border-zinc-800 hover:border-blue-500/70 text-zinc-200 hover:text-white transition-all cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Live IP & Locale Strip */}
@@ -305,6 +337,203 @@ export function SideControlDrawer({
               <h3 className="font-display text-sm font-bold text-white">
                 {t.drawer.settingsTitle}
               </h3>
+            </div>
+
+            {/* 3-0. App Layers Zoom In & Out (Featured at Top of Settings) */}
+            <div className="rounded-2xl bg-[#121218] border border-blue-500/35 p-4 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-xs font-bold text-white">
+                  <ZoomIn className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>{t.drawer.zoomSectionLabel}</span>
+                </span>
+                {(preferences.uiZoom !== 100 ||
+                  preferences.readerZoom !== 100 ||
+                  preferences.layerScale !== 'normal') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePreferences({ uiZoom: 100, readerZoom: 100, layerScale: 'normal' })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-[#07090F] hover:bg-blue-950/60 border border-blue-500/50 text-[11px] font-bold text-blue-300 hover:text-white transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    {t.drawer.zoomResetBtn}
+                  </button>
+                )}
+              </div>
+
+              {/* App Interface & All Layers Zoom */}
+              <div className="space-y-2.5 rounded-xl bg-[#07090F] border border-zinc-800 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-zinc-100">{t.drawer.uiZoomLabel}</div>
+                    <p className="text-[11px] text-zinc-400 leading-snug">{t.drawer.uiZoomDesc}</p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-blue-600/20 border border-blue-500/40 font-mono-num text-xs font-extrabold text-blue-300 shrink-0">
+                    {preferences.uiZoom}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={preferences.uiZoom <= UI_ZOOM_MIN}
+                    aria-label={`${t.drawer.zoomOutLabel} - ${t.drawer.uiZoomLabel}`}
+                    onClick={() =>
+                      updatePreferences({ uiZoom: preferences.uiZoom - UI_ZOOM_STEP })
+                    }
+                    className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-[#101218] hover:bg-blue-600 border border-zinc-700 hover:border-blue-500 text-zinc-100 hover:text-white disabled:opacity-40 transition-all cursor-pointer shrink-0"
+                  >
+                    <ZoomOut className="w-4 h-4" />
+                  </button>
+
+                  <input
+                    type="range"
+                    min={UI_ZOOM_MIN}
+                    max={UI_ZOOM_MAX}
+                    step={UI_ZOOM_STEP}
+                    value={preferences.uiZoom}
+                    aria-label={t.drawer.uiZoomLabel}
+                    onChange={(e) => updatePreferences({ uiZoom: Number(e.target.value) })}
+                    className="flex-1 h-2 rounded-lg bg-zinc-800 accent-blue-500 cursor-pointer"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={preferences.uiZoom >= UI_ZOOM_MAX}
+                    aria-label={`${t.drawer.zoomInLabel} - ${t.drawer.uiZoomLabel}`}
+                    onClick={() =>
+                      updatePreferences({ uiZoom: preferences.uiZoom + UI_ZOOM_STEP })
+                    }
+                    className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white disabled:opacity-40 transition-all cursor-pointer shrink-0"
+                  >
+                    <ZoomIn className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[80, 100, 115, 130].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => updatePreferences({ uiZoom: preset })}
+                      className={`py-1.5 min-h-[34px] rounded-lg border font-mono-num text-[11px] font-bold transition-all cursor-pointer ${
+                        preferences.uiZoom === preset
+                          ? 'bg-blue-600 border-blue-500 text-white'
+                          : 'bg-[#101218] border-zinc-800 hover:border-blue-500/60 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Card & Grid Layer Size */}
+              <div className="space-y-2.5 rounded-xl bg-[#07090F] border border-zinc-800 p-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+                    <Layers className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                    <span>{t.drawer.layerScaleLabel}</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-snug mt-0.5">
+                    {t.drawer.layerScaleDesc}
+                  </p>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'small', label: t.drawer.layerSmall, icon: ZoomOut },
+                      { id: 'normal', label: t.drawer.layerNormal, icon: Layers },
+                      { id: 'large', label: t.drawer.layerLarge, icon: ZoomIn },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = preferences.layerScale === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updatePreferences({ layerScale: opt.id })}
+                        className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 min-h-[40px] rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                          active
+                            ? 'bg-blue-600 border-blue-500 text-white shadow-sm shadow-blue-950/50'
+                            : 'bg-[#101218] border-zinc-800 hover:border-blue-500/60 text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Manga Chapter Pages Zoom */}
+              <div className="space-y-2.5 rounded-xl bg-[#07090F] border border-zinc-800 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-zinc-100">{t.drawer.readerZoomLabel}</div>
+                    <p className="text-[11px] text-zinc-400 leading-snug">{t.drawer.readerZoomDesc}</p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-blue-600/20 border border-blue-500/40 font-mono-num text-xs font-extrabold text-blue-300 shrink-0">
+                    {preferences.readerZoom}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={preferences.readerZoom <= READER_ZOOM_MIN}
+                    aria-label={`${t.drawer.zoomOutLabel} - ${t.drawer.readerZoomLabel}`}
+                    onClick={() =>
+                      updatePreferences({ readerZoom: preferences.readerZoom - READER_ZOOM_STEP })
+                    }
+                    className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-[#101218] hover:bg-blue-600 border border-zinc-700 hover:border-blue-500 text-zinc-100 hover:text-white disabled:opacity-40 transition-all cursor-pointer shrink-0"
+                  >
+                    <ZoomOut className="w-4 h-4" />
+                  </button>
+
+                  <input
+                    type="range"
+                    min={READER_ZOOM_MIN}
+                    max={READER_ZOOM_MAX}
+                    step={READER_ZOOM_STEP}
+                    value={preferences.readerZoom}
+                    aria-label={t.drawer.readerZoomLabel}
+                    onChange={(e) => updatePreferences({ readerZoom: Number(e.target.value) })}
+                    className="flex-1 h-2 rounded-lg bg-zinc-800 accent-blue-500 cursor-pointer"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={preferences.readerZoom >= READER_ZOOM_MAX}
+                    aria-label={`${t.drawer.zoomInLabel} - ${t.drawer.readerZoomLabel}`}
+                    onClick={() =>
+                      updatePreferences({ readerZoom: preferences.readerZoom + READER_ZOOM_STEP })
+                    }
+                    className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white disabled:opacity-40 transition-all cursor-pointer shrink-0"
+                  >
+                    <ZoomIn className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[70, 100, 130, 160].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => updatePreferences({ readerZoom: preset })}
+                      className={`py-1.5 min-h-[34px] rounded-lg border font-mono-num text-[11px] font-bold transition-all cursor-pointer ${
+                        preferences.readerZoom === preset
+                          ? 'bg-blue-600 border-blue-500 text-white'
+                          : 'bg-[#101218] border-zinc-800 hover:border-blue-500/60 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {/* 3A. Language & Translation File Controls */}
@@ -485,6 +714,9 @@ export function SideControlDrawer({
                 </button>
               </div>
             </div>
+
+            {/* 3B. Device Permissions & Offline/*6 Storage */}
+            <PermissionsPanel isArabic={lang === 'ar'} onNotify={onNotify} onBack={onClose} />
 
             {/* 3C. Account & System Controls */}
             <div className="rounded-2xl bg-[#121218] border border-zinc-800 p-4 space-y-2.5">
